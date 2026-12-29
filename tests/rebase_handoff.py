@@ -373,6 +373,22 @@ def test_conflict_round_settles_open_review_findings():
     assert only in requested and bors["body"] in requested and heading not in requested
     handoff = prompt(finding, labels=("needs-rebase",), comments=[bors], conflicting=False)
     assert only not in handoff and bors["body"] in handoff and heading not in handoff
+    # A request too long for the prompt is still a request: its text is left out and its scope is
+    # kept, with the handoff label and without it.
+    oversized = {**bors, "body": bors["body"] + "\n" + "x" * 32768}
+    for labels in (("needs-rebase",), ()):
+        omitted = prompt(finding, labels=labels, comments=[oversized])
+        assert only in omitted and heading not in omitted, labels
+        assert "Authenticated recovery request for this head" not in omitted, labels
+        assert omitted == prompt(labels=labels, comments=[oversized]), labels
+    # So is an import request that the conflict made obsolete. (Last: the GitHub object remembers it.)
+    imported = {
+        "user": {"login": "tauceti-review-bot[bot]"},
+        "body": f"Merge-queue recovery for head `{HEAD[:7]}`: stale import after a clean merge.\n"
+        f"<!--tauceti-import-repair:v1 {HEAD}-->\n<!--tauceti-import-base:v1 {'b' * 40}-->",
+    }
+    obsolete = prompt(finding, comments=[imported])
+    assert only in obsolete and imported["body"] not in obsolete and heading not in obsolete
 
 
 if __name__ == "__main__":
