@@ -130,6 +130,7 @@ from .constants import (
     REVIEW_PROVIDER_DOWN_EXIT,
     REVIEW_PUBLICATION_SUPERSEDED_EXIT,
     ROADMAP,
+    ROUND_TIMEOUT,  # noqa: F401  (only so that the new test can set it; no behaviour changes)
     SANDBOX_DEFAULT,
     TAUCETI,
 )
