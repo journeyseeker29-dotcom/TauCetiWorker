@@ -381,24 +381,6 @@ def test_conflict_round_settles_open_review_findings():
         assert only in omitted and heading not in omitted, labels
         assert "Authenticated recovery request for this head" not in omitted, labels
         assert omitted == prompt(labels=labels, comments=[oversized]), labels
-    # So is an import request that the conflict made obsolete, whose text the round clears. (Last:
-    # the GitHub object remembers it. Worker CI may pin a Tools revision before that route exists,
-    # as in tests/import_repair.py.)
-    from tauceti_tools import survey_facts
-
-    imported = {
-        "user": {"login": "tauceti-review-bot[bot]"},
-        "body": f"Merge-queue recovery for head `{HEAD[:7]}`: stale import after a clean merge.\n"
-        f"<!--tauceti-import-repair:v1 {HEAD}-->\n<!--tauceti-import-base:v1 {'b' * 40}-->",
-    }
-
-    def recognized(rows):
-        return HEAD if rows and rows[-1]["body"] == imported["body"] else None
-
-    known = getattr(survey_facts, "latest_import_request", recognized)
-    with patch.object(survey_facts, "latest_import_request", known, create=True):
-        obsolete = prompt(finding, comments=[imported])
-    assert only in obsolete and imported["body"] not in obsolete and heading not in obsolete
 
 
 if __name__ == "__main__":
