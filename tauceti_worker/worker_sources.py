@@ -345,7 +345,7 @@ def activate(source, cfg):
         )
         claim_wrapper.chmod(0o700)
         env = scoped_git_environment(source.repository.forge, token_file=token_file, purpose="workspace")
-        from tauceti_tools.forge import Incomplete
+        from tauceti_tools.forge import ForgeError, Incomplete
 
         from .source_identity import SourceActor
 
@@ -359,7 +359,14 @@ def activate(source, cfg):
             raise SourceUnavailable("native commit author changed")
         actor = current
         email = profile.get("email") or ""
-        if profile.get("hide_email") or "@" not in email or any(character.isspace() for character in email):
+        # Forgejo answers a token with its own account's real address whatever the account chose, and
+        # names that choice ("Hide email address") in the settings only. Commits carry the address
+        # only when the settings say it is shown.
+        try:
+            shown = source.api.request("GET", "user/settings").get("hide_email") is False
+        except (ForgeError, AttributeError):
+            shown = False
+        if not shown or "@" not in email or any(character.isspace() for character in email):
             email = actor.login + "@noreply." + urlsplit(source.repository.forge.url).hostname
         for role in ("AUTHOR", "COMMITTER"):
             env[f"GIT_{role}_NAME"] = actor.login
