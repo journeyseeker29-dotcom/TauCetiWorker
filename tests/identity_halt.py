@@ -773,8 +773,9 @@ class ForgejoHaltTests(unittest.TestCase):
         self.assertFalse(self.halt.exists())
         self.assertIsNone(self.published()["auth_reason"])
 
-    def serve(self, *users):
-        """Answer the repository binding, and /user with each of `users` in turn (the last repeats)."""
+    def serve(self, *users, settings=404):
+        """Answer the repository binding, /user with each of `users` in turn (the last repeats), and
+        /user/settings with `settings`."""
         users = list(users)
 
         def answer(url):
@@ -782,6 +783,8 @@ class ForgejoHaltTests(unittest.TestCase):
                 return {"id": 7, "full_name": "one/project", "archived": False, "permissions": {"push": True}}
             if url.endswith("/user"):
                 return users.pop(0) if len(users) > 1 else users[0]
+            if url.endswith("/user/settings"):
+                return settings
             return 404
 
         self.forgejo.answer = answer
@@ -856,6 +859,28 @@ class ForgejoHaltTests(unittest.TestCase):
             copy = Path(os.environ["TAUCETI_FORGEJO_TOKEN_FILE"])
         self.assertFalse(copy.parent.exists())
         self.assertEqual(sorted(path.name for path in token.parent.iterdir()), [token.name])
+
+    def test_commits_carry_the_account_address_only_when_its_settings_show_it(self):
+        # Forgejo answers a token with its own account's real address even when the account hides
+        # it, and reports "Hide email address" under /user/settings only.
+        user = {"id": 3, "login": "worker", "email": "worker@example.org"}
+        hidden = "worker@noreply.forgejo.test"
+        for settings, expected in (
+            ({"hide_email": True}, hidden),
+            ({"hide_email": False}, "worker@example.org"),
+            ({}, hidden),
+            (404, hidden),
+        ):
+            with self.subTest(settings=settings):
+                self.serve(user, settings=settings)
+                with self.activation():
+                    configured = {
+                        os.environ[f"GIT_CONFIG_KEY_{index}"]: os.environ[f"GIT_CONFIG_VALUE_{index}"]
+                        for index in range(int(os.environ["GIT_CONFIG_COUNT"]))
+                    }
+                    self.assertEqual(os.environ["GIT_AUTHOR_EMAIL"], expected)
+                    self.assertEqual(os.environ["GIT_COMMITTER_EMAIL"], expected)
+                    self.assertEqual(configured["user.email"], expected)
 
     def test_the_executing_actor_is_held_to_the_configured_user(self):
         from tauceti_worker.source_cli import load_source
