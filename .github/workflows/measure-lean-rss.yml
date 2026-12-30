@@ -1,0 +1,143 @@
+# Measurement only, on the branch measure/lean-pair of a fork, never part of a pull request. Started by hand.
+# Public code, no secret, no push. Three runners:
+#   none     the peak memory of single Lean compiler calls for further large files of the public library TauCeti;
+#   base     huge files compiled at the same time through scripts/tauceti-lean as it is on main;
+#   patched  the same through this branch's scripts/tauceti-lean.
+name: measure lean rss
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        helper: [none, base, patched]
+    env:
+      HELPER: ${{ matrix.helper }}
+      BASE_SHA: 7bb628a28dccdd14c98547f84b0e93eb7fd05b12
+      MODS: >-
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Janko.Three.Sylow
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Fischer.TwentyTwo.Sylow
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Held.Order
+        TauCeti.RepresentationTheory.CharacterTable.Dixon.ClassData.Alternating.Five
+      HUGE: >-
+        TauCeti.GroupTheory.SpecificGroups.CFSG.BasicProperties.Tits.Order
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Conway.Two.Order
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Rudvalis.Order
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Fischer.TwentyTwo.Order.Graph
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install elan
+        run: |
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: TauCeti main, its toolchain, the published caches
+        run: |
+          git clone -q --depth 1 https://github.com/TauCetiProject/TauCeti "$RUNNER_TEMP/TauCeti"
+          mkdir -p "$HOME/.lake"
+          cat > "$HOME/.lake/config.toml" <<'EOC'
+          [[cache.service]]
+          name = "tauceti-public"
+          kind = "s3"
+          artifactEndpoint = "https://cache.taucetiproject.org/artifacts"
+          revisionEndpoint = "https://cache.taucetiproject.org/revisions"
+          EOC
+          cd "$RUNNER_TEMP/TauCeti"
+          echo "measure | revision $(git rev-parse HEAD) $(git log -1 --format=%cI)"
+          echo "measure | toolchain $(cat lean-toolchain)"
+          echo "measure | host $(nproc) cpus, $(grep -E 'MemTotal|MemAvailable|SwapTotal' /proc/meminfo | tr -s ' ' | tr '\n' ' ')kernel $(uname -r), image ${ImageOS:-?} ${ImageVersion:-?}"
+          lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
+          tail -1 "$RUNNER_TEMP/mathlib-cache.log"
+          ok=""; for pause in 5 60 0; do
+            if lake cache get --service tauceti-public --repo TauCetiProject/TauCeti --mappings-only --max-revs=100 > "$RUNNER_TEMP/map.log" 2>&1; then ok=1; break; fi; sleep "$pause"; done
+          [ -n "$ok" ] || { tail -n 5 "$RUNNER_TEMP/map.log" | cut -c1-600; echo "measure | the published cache map could not be fetched"; exit 1; }
+      - name: Toolchain copies, one whose bin/lean measures and one whose bin/lean is the helper in front of it
+        run: |
+          cd "$RUNNER_TEMP/TauCeti"
+          real="$(readlink -f "$(elan which lean)")"; original="$(dirname "$(dirname "$real")")"
+          copy() {  # <directory> <program installed as bin/lean>
+            mkdir -p "$1/bin"
+            for path in "$original"/*; do [ "$(basename "$path")" = bin ] || ln -s "$path" "$1/$(basename "$path")"; done
+            for path in "$original"/bin/*; do [ "$(basename "$path")" = lean ] || ln -s "$path" "$1/bin/$(basename "$path")"; done
+            install -m 0755 "$2" "$1/bin/lean"
+          }
+          copy "$RUNNER_TEMP/measure-toolchain" "$GITHUB_WORKSPACE/.github/measure/lean-rss.py"
+          printf '{"lean": "%s"}\n' "$real" > "$RUNNER_TEMP/measure-toolchain/.measure-lean.json"
+          echo "measure | real compiler $real: $("$real" --version)"
+          front="$RUNNER_TEMP/measure-toolchain"
+          if [ "$HELPER" != none ]; then
+            if [ "$HELPER" = base ]; then
+              curl -sSfL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/TauCetiProject/TauCetiWorker/$BASE_SHA/scripts/tauceti-lean" -o "$RUNNER_TEMP/helper"
+            else
+              cp "$GITHUB_WORKSPACE/scripts/tauceti-lean" "$RUNNER_TEMP/helper"
+            fi
+            echo "measure | helper $HELPER: sha256 $(sha256sum "$RUNNER_TEMP/helper" | cut -c1-16), mentions of huge_turn $(grep -c huge_turn "$RUNNER_TEMP/helper" || true)"
+            front="$RUNNER_TEMP/helper-toolchain"
+            copy "$front" "$RUNNER_TEMP/helper"
+            printf '{"lean": "%s"}\n' "$RUNNER_TEMP/measure-toolchain/bin/lean" > "$front/.tauceti-lean.json"
+          fi
+          echo "FRONT=$front" >> "$GITHUB_ENV"
+          echo "measure | through the front: $("$front/bin/lean" --version); prefix $("$front/bin/lean" --print-prefix)"
+      - name: Single files, each module's imports from the cache, then the module alone
+        if: matrix.helper == 'none'
+        env:
+          LAKE_OVERRIDE_LEAN: "true"
+        run: |
+          cd "$RUNNER_TEMP/TauCeti"; log="$RUNNER_TEMP/build.log"
+          export LEAN="$FRONT/bin/lean" MEASURE_LEAN_LOG="$RUNNER_TEMP/lean-rss.jsonl"
+          : > "$MEASURE_LEAN_LOG"
+          for MOD in $MODS; do
+            f="$(printf '%s' "$MOD" | tr . /).lean"; [ -f "$f" ] || { echo "measure | no such file on main: $f"; continue; }
+            echo "measure | $f: $(wc -l < "$f") lines, $(wc -c < "$f") bytes"
+            SECONDS=0; rc=0; timeout -k 20 900 lake build --iofail "+$MOD" > "$log" 2>&1 || rc=$?
+            echo "measure | $MOD imports ready: lake build exit $rc after $SECONDS s; fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true)"
+            [ "$rc" = 0 ] || { LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 8 | cut -c1-300 | sed 's/^/measure |   /'; continue; }
+            before="$(wc -l < "$MEASURE_LEAN_LOG")"
+            printf '\n-- measured\n' >> "$f"   # the source changes, so Lake compiles this module again, and only this one
+            SECONDS=0; rc=0; timeout -k 20 1500 lake build --iofail "+$MOD" > "$log" 2>&1 || rc=$?
+            echo "measure | $MOD alone: lake build exit $rc after $SECONDS s; fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true), compiler calls recorded $(( $(wc -l < "$MEASURE_LEAN_LOG") - before ))"
+            [ "$rc" = 0 ] || LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 8 | cut -c1-300 | sed 's/^/measure |   /'
+            git checkout -q -- "$f"
+          done
+          echo "measure | every compiler call recorded, one JSON object each (KiB):"
+          sed "s|$RUNNER_TEMP/||g; s/^/measure | RECORD /" "$MEASURE_LEAN_LOG"
+      - name: Huge files at the same time, first two of them, then all four
+        if: matrix.helper != 'none'
+        env:
+          LAKE_OVERRIDE_LEAN: "true"
+        run: |
+          cd "$RUNNER_TEMP/TauCeti"; log="$RUNNER_TEMP/build.log"; mem="$RUNNER_TEMP/mem.log"
+          export LEAN="$FRONT/bin/lean" MEASURE_LEAN_LOG="$RUNNER_TEMP/lean-rss.jsonl"
+          : > "$MEASURE_LEAN_LOG"
+          targets=""; for MOD in $HUGE; do targets="$targets +$MOD"; done
+          SECONDS=0; rc=0; timeout -k 20 1500 lake build --iofail $targets > "$log" 2>&1 || rc=$?
+          echo "pair | imports ready: lake build exit $rc after $SECONDS s; fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true), compiler calls $(wc -l < "$MEASURE_LEAN_LOG")"
+          [ "$rc" = 0 ] || { LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 8 | cut -c1-300 | sed 's/^/pair |   /'; exit 1; }
+          together() {  # <name> <module>...: the sources change, so Lake compiles exactly these modules again, in one build
+            name="$1"; shift; targets=""; files=""
+            for MOD in "$@"; do
+              f="$(printf '%s' "$MOD" | tr . /).lean"; printf '\n-- measured %s\n' "$name" >> "$f"; targets="$targets +$MOD"; files="$files $f"
+            done
+            before="$(wc -l < "$MEASURE_LEAN_LOG")"; : > "$mem"; sudo dmesg -C || true
+            echo "pair | $name ($HELPER helper) starts: $(grep -E 'MemAvailable|SwapFree' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+            ( n=0; while sleep 1; do
+                line="$(awk '/^MemAvailable|^SwapFree/{printf "%d ", $2/1024}' /proc/meminfo)"; echo "$line" >> "$mem"; n=$((n+1))
+                if [ $((n % 15)) = 0 ]; then echo "pair | $name second $n, MemAvailable and SwapFree in MB: $line"; fi
+              done ) & sampler=$!
+            SECONDS=0; rc=0; timeout -k 20 1500 lake build --iofail $targets > "$log" 2>&1 || rc=$?
+            kill "$sampler" 2>/dev/null || true
+            echo "pair | RESULT $name ($HELPER helper): lake build exit $rc after $SECONDS s; built $(grep -a -c '\] Built ' "$log" || true); lowest MemAvailable $(cut -d' ' -f1 "$mem" | sort -n | head -1) MB, lowest SwapFree $(cut -d' ' -f2 "$mem" | sort -n | head -1) MB"
+            [ "$rc" = 0 ] || LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 8 | cut -c1-300 | sed 's/^/pair |   /'
+            sudo dmesg | grep -i -E 'out of memory|oom-kill' | tail -n 4 | cut -c1-240 | sed 's/^/pair |   kernel: /' || true
+            tail -n +"$((before + 1))" "$MEASURE_LEAN_LOG" | sed "s|$RUNNER_TEMP/||g; s/^/pair | RECORD $name /"
+            pkill -9 -x lean || true; sleep 3
+            git checkout -q -- $files
+          }
+          set -- $HUGE
+          together two "$1" "$2"
+          together four "$@"
