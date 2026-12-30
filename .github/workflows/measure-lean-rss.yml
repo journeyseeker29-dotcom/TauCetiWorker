@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        helper: [none, base, patched]
+        helper: [base, patched]
     env:
       HELPER: ${{ matrix.helper }}
       BASE_SHA: 7bb628a28dccdd14c98547f84b0e93eb7fd05b12
@@ -27,8 +27,10 @@ jobs:
       HUGE: >-
         TauCeti.GroupTheory.SpecificGroups.CFSG.BasicProperties.Tits.Order
         TauCeti.GroupTheory.SpecificGroups.Sporadic.Conway.Two.Order
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Janko.Three.Sylow
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Fischer.TwentyTwo.Sylow
+        TauCeti.GroupTheory.SpecificGroups.Sporadic.Held.Order
         TauCeti.GroupTheory.SpecificGroups.Sporadic.Rudvalis.Order
-        TauCeti.GroupTheory.SpecificGroups.Sporadic.Fischer.TwentyTwo.Order.Graph
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install elan
@@ -106,7 +108,7 @@ jobs:
           done
           echo "measure | every compiler call recorded, one JSON object each (KiB):"
           sed "s|$RUNNER_TEMP/||g; s/^/measure | RECORD /" "$MEASURE_LEAN_LOG"
-      - name: Huge files at the same time, first two of them, then all four
+      - name: Huge files at the same time, first two of them, then all six
         if: matrix.helper != 'none'
         env:
           LAKE_OVERRIDE_LEAN: "true"
@@ -140,4 +142,4 @@ jobs:
           }
           set -- $HUGE
           together two "$1" "$2"
-          together four "$@"
+          together six "$@"
