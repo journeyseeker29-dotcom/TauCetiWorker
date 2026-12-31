@@ -300,16 +300,13 @@ def main():
         "start exactly one, in\nthe foreground, and wait for its answer",
         "Do not launch another agent CLI from the shell for this",
         (
-            "> Start with `git status --short` and `git diff HEAD`. In a file that "
-            "already existed, judge only\n"
-            "> the declarations the diff adds or changes; the rest is context. Read "
-            "`/opt/rubrics/rubrics.md`, then each\n"
-            '> changed file once in full: <paths>.'
+            "> Start with `git status --short` and `git diff HEAD`. In a file that already existed, judge only\n> the "
+            "declarations the diff adds or changes; the rest is context. Read `/opt/rubrics/rubrics.md`, then each\n> "
+            "changed file once in full: <paths>.",
         ),
         (
-            "A wait that only times out is not a failure: wait again, up to about 12 "
-            "minutes, and do not\n"
-            'edit while the reader is still running.'
+            "A wait that only times out is not a failure: wait again, up to about 12 minutes, and do not\nedit while "
+            "the reader is still running.",
         ),
         "If there is nothing, answer `NO FINDINGS`.",
         "Do not start a second\nreader.",
