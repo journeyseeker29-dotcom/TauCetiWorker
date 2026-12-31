@@ -268,6 +268,90 @@ def simultaneous_claim_creates_select_one_worker():
         assert rejected.returncode == 2, rejected.stderr
 
 
+def acquire_from_shared_scratch(root, after, then):
+    """Acquire branch/123 through the scratch repository root/scratch.git, which another worker is
+    writing. `sleep` only counts, and the call number `after` runs `then`: what the other one does
+    meanwhile. Returns the result, the number of sleeps, and the leases at each remote."""
+    sleeps, shim = root / "sleeps", root / "bin"
+    remotes = {name: root / f"{name}.git" for name in ("claims", "previous")}
+    for remote in remotes.values():
+        subprocess.run(["git", "init", "-q", "--bare", remote], check=True)
+    shim.mkdir()
+    sleep = shim / "sleep"
+    sleep.write_text(f'#!/bin/sh\necho >>"{sleeps}"\n[ "$(wc -l <"{sleeps}")" -ne {after} ] || {then}\n')
+    sleep.chmod(0o755)
+    settings = [(f"url.{remote}.insteadOf", f"https://github.com/fixture/{name}") for name, remote in remotes.items()]
+    settings.append(("protocol.file.allow", "always"))
+    env = {
+        **os.environ,
+        "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_COUNT": str(len(settings)),
+        **{f"GIT_CONFIG_KEY_{i}": key for i, (key, _) in enumerate(settings)},
+        **{f"GIT_CONFIG_VALUE_{i}": value for i, (_, value) in enumerate(settings)},
+        "CLAIM_REPO": "fixture/claims",
+        "TAUCETI_WORKER_ID": "second",
+        "CLAIM_GITDIR": str(root / "scratch.git"),
+    }
+    result = subprocess.run(
+        [REPO / "scripts/claim.sh", "acquire", "branch/123", "1500"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    leases = {
+        name: subprocess.run(
+            ["git", "-C", remote, "for-each-ref", "--format=%(refname)"], capture_output=True, text=True, check=True
+        ).stdout.split()
+        for name, remote in remotes.items()
+    }
+    return result, len(sleeps.read_text().splitlines()) if sleeps.exists() else 0, leases
+
+
+def a_half_made_scratch_repository_is_waited_for():
+    """Workers on one host share claim.sh's scratch repository, and one may find its directory before
+    another's `git init` has filled it. It looks ten times, `sleep`ing in between, before it fails. It
+    never takes a repository around that directory for the scratch repository."""
+    for made_after, expected in ((3, (0, 3)), (0, (2, 10))):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch, around = root / "scratch.git", "https://github.com/fixture/around"
+            subprocess.run(["git", "init", "-q", root], check=True)
+            subprocess.run(["git", "-C", root, "remote", "add", "origin", around], check=True)
+            scratch.mkdir()
+            result, slept, _ = acquire_from_shared_scratch(root, made_after, f'exec git init -q --bare "{scratch}"')
+            assert (result.returncode, slept) == expected, (made_after, result.returncode, slept, result.stderr)
+            origin = subprocess.run(
+                ["git", "-C", root, "config", "remote.origin.url"], capture_output=True, text=True, check=True
+            )
+            assert origin.stdout.strip() == around, origin.stdout
+
+
+def a_locked_scratch_repository_never_sends_a_claim_to_its_previous_origin():
+    """Another writer can hold the scratch repository's config lock. A claim then waits to correct an
+    origin that names another repository, and fails if it cannot: its peers would not see a lease
+    there. An origin that is already right needs no write."""
+    for origin, freed_after, expected, leases in (
+        ("previous", 0, (2, 10), {"claims": [], "previous": []}),
+        ("previous", 3, (0, 3), {"claims": ["refs/tauceti-claims/branch/123"], "previous": []}),
+        ("claims", 0, (0, 0), {"claims": ["refs/tauceti-claims/branch/123"], "previous": []}),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch = root / "scratch.git"
+            subprocess.run(["git", "init", "-q", "--bare", scratch], check=True)
+            url = f"https://github.com/fixture/{origin}"
+            subprocess.run(["git", "-C", scratch, "remote", "add", "origin", url], check=True)
+            lock = scratch / "config.lock"
+            lock.touch()
+            result, slept, found = acquire_from_shared_scratch(root, freed_after, f'rm "{lock}"')
+            case = (origin, freed_after, result.returncode, slept, found, result.stderr)
+            assert (result.returncode, slept) == expected, case
+            assert found == leases, case
+
+
 def heartbeat_child_uses_selected_repo():
     captured = {}
     real_popen = round_mod.subprocess.Popen
@@ -679,6 +763,89 @@ def rotating_keys_keep_the_outage_dated_from_its_first_failure():
         assert len(clock.warnings) == 1
 
 
+def same_worker_id_on_two_hosts_cannot_take_over_or_delete_lease():
+    """Two workers sharing TAUCETI_WORKER_ID=worker1 get distinct per-round claim owners (#1294)."""
+    import json as _json
+
+    from tauceti_worker import work_units as wu_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        bare = tmp / "claims.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+        gitdir_a = tmp / "cache-a.git"
+        gitdir_b = tmp / "cache-b.git"
+        gitconfig = tmp / "gitconfig"
+        gitconfig.write_text(
+            '[url "' + str(bare) + '"]' + chr(10) + chr(9) + "insteadOf = https://github.com/example/claims" + chr(10)
+        )
+        saved = os.environ.copy()
+        real_resolve = gh_mod._resolve_claims_repo
+        real_hb = round_mod.Claims.start_heartbeat
+        try:
+            os.environ["TAUCETI_WORKER_ID"] = "worker1"
+            os.environ["GIT_CONFIG_GLOBAL"] = str(gitconfig)
+            os.environ.pop("TAUCETI_CLAIM_OWNER", None)
+            os.environ.pop("TAUCETI_SOURCE_BINDING", None)
+            gh_mod._resolve_claims_repo = lambda: "example/claims"
+            round_mod.Claims.start_heartbeat = lambda self, key, repo: None
+
+            cfg_a = SimpleNamespace(wid="worker1", state=tmp / "state-a")
+            cfg_a.state.mkdir()
+            cfg_b = SimpleNamespace(wid="worker1", state=tmp / "state-b")
+            cfg_b.state.mkdir()
+
+            # Worker A acquires branch/777
+            os.environ["CLAIM_GITDIR"] = str(gitdir_a)
+            claims_a = round_mod.Claims(cfg_a, FakeContext())
+            assert claims_a.begin_branch_work(777, "a" * 40, "feat", "alice", "TauCeti") is True
+            owner_a = os.environ.get("TAUCETI_CLAIM_OWNER", "")
+            assert owner_a.startswith("worker1.") and owner_a != "worker1", f"expected unique owner, got {owner_a!r}"
+
+            # Pre-dispatch check on Worker B (same wid=worker1, no TAUCETI_CLAIM_OWNER) sees lease held elsewhere
+            os.environ.pop("TAUCETI_CLAIM_OWNER", None)
+            os.environ["CLAIM_GITDIR"] = str(gitdir_b)
+            worker_b = SimpleNamespace(
+                cfg=cfg_b, gh=SimpleNamespace(worker_capable=False), claim_hint_unavailable=False
+            )
+            assert wu_mod._claim_held_elsewhere(worker_b, "branch/777", "example/claims") is True
+
+            # Worker B with same TAUCETI_WORKER_ID=worker1 cannot take over branch/777
+            claims_b = round_mod.Claims(cfg_b, FakeContext())
+            assert claims_b.begin_branch_work(777, "a" * 40, "feat", "alice", "TauCeti") is False
+
+            # Worker B releasing with its own owner does not delete Worker A's lease
+            rel_env = {
+                **os.environ,
+                "CLAIM_REPO": "example/claims",
+                "CLAIM_GITDIR": str(gitdir_b),
+                "TAUCETI_CLAIM_OWNER": "worker1.otherhost",
+            }
+            subprocess.run([str(REPO / "scripts" / "claim.sh"), "release", "branch/777"], env=rel_env, check=True)
+            read_out = subprocess.run(
+                [str(REPO / "scripts" / "claim.sh"), "read", "branch/777"],
+                env={**os.environ, "CLAIM_REPO": "example/claims", "CLAIM_GITDIR": str(gitdir_a)},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            assert _json.loads(read_out)["owner"] == owner_a
+
+            # Same for author/ claims
+            os.environ["CLAIM_GITDIR"] = str(gitdir_a)
+            claims_a2 = round_mod.Claims(cfg_a, FakeContext())
+            assert claims_a2.begin_target_work("DemoArea", "target-1") == 0
+            os.environ.pop("TAUCETI_CLAIM_OWNER", None)
+            os.environ["CLAIM_GITDIR"] = str(gitdir_b)
+            claims_b2 = round_mod.Claims(cfg_b, FakeContext())
+            assert claims_b2.begin_target_work("DemoArea", "target-1") == 1
+        finally:
+            gh_mod._resolve_claims_repo = real_resolve
+            round_mod.Claims.start_heartbeat = real_hb
+            os.environ.clear()
+            os.environ.update(saved)
+
+
 fails = sum(
     check(name, case)
     for name, case in (
@@ -707,9 +874,18 @@ fails = sum(
             unreadable_namespace_is_an_error_not_an_absent_claim,
         ),
         ("simultaneous claim creation has one winner and one collision", simultaneous_claim_creates_select_one_worker),
+        ("a scratch repository another worker is making is waited for", a_half_made_scratch_repository_is_waited_for),
+        (
+            "a locked scratch repository never sends a claim to its previous origin",
+            a_locked_scratch_repository_never_sends_a_claim_to_its_previous_origin,
+        ),
         ("heartbeat child inherits the selected repository", heartbeat_child_uses_selected_repo),
         ("git-safe-push scopes its lease check to the selected repository", safe_push_scopes_claim_repo),
         ("the push and PR wrappers check the claim as its owner", wrappers_check_the_claim_as_its_owner),
+        (
+            "same worker id on two hosts cannot take over or delete a lease",
+            same_worker_id_on_two_hosts_cannot_take_over_or_delete_lease,
+        ),
         ("a heartbeat whose lease was taken reports it lost at once", heartbeat_lost_lease_cancels_at_once),
         (
             "a heartbeat retries renewal errors while the lease lasts",

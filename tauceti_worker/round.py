@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 from . import claim_outage
 from .config import ClaimCollision, Config, Die, GitHubUnavailable, log
@@ -37,6 +38,7 @@ class RoundContext:
 
     def __init__(self, cfg: Config, *, record_activity=True):
         self.cfg = cfg
+        self._environ = dict(os.environ)  # Before the round adds to it; see `start_after_round`.
         self.deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE") or (time.time() + ROUND_TIMEOUT))
         os.environ["TAUCETI_ROUND_DEADLINE"] = str(self.deadline)
         self._fd: int | None = None
@@ -151,6 +153,13 @@ class RoundContext:
             except OSError:
                 pass
             self._fd = None
+        # Last: nothing of this round needs its build tree any more.
+        from .background_relink import start_after_round
+
+        try:
+            start_after_round(self._environ)
+        except Exception as e:
+            log(f"canonical store: between-rounds relink not started: {e}")
 
     def __exit__(self, *exc) -> bool:
         self.interrupted = exc[0] in (SystemExit, KeyboardInterrupt)
@@ -302,6 +311,11 @@ class Claims:
         self.collisions = 0
         self.lease_started: float | None = None
         self.strict_owner = ""
+        self.owner = ""
+
+    def _new_owner(self) -> str:
+        wid = getattr(self.cfg, "wid", None) or os.environ.get("TAUCETI_WORKER_ID") or "worker"
+        return f"{wid}.{uuid.uuid4().hex}"
 
     def begin_branch_work(self, pr: int, head: str, refname: str, owner: str, repo: str, *, strict=False) -> bool:
         """Take the branch claim and set the push-arbiter env. Returns False if claimed elsewhere
@@ -329,6 +343,8 @@ class Claims:
         claim_env = {**os.environ, "CLAIM_REPO": claim_repo}
         # Two hosts can have the same configured worker id. Give this attempt its own lease.
         self.strict_owner = "import-" + os.urandom(16).hex() if strict else ""
+        self.owner = self.strict_owner or self._new_owner()
+        claim_env["TAUCETI_CLAIM_OWNER"] = self.owner
         if self.strict_owner:
             claim_env["TAUCETI_WORKER_ID"] = self.strict_owner
         self.lease_started = time.time()  # claim.sh dates the lease's expiry from no earlier than this
@@ -349,6 +365,8 @@ class Claims:
         if rc != 0:
             os.environ.pop("TAUCETI_CLAIM_KEY", None)
             os.environ.pop("TAUCETI_CLAIM_REPO", None)
+            os.environ.pop("TAUCETI_CLAIM_OWNER", None)
+            self.owner = ""
             if strict:
                 log(f"branch #{pr}: no confirmed import repair lease — skipping")
                 return False
@@ -366,6 +384,7 @@ class Claims:
         # The push arbiter keeps this branch lease namespace independently of an agent's target claim.
         os.environ["TAUCETI_CLAIM_REPO"] = claim_repo
         os.environ["TAUCETI_CLAIM_KEY"] = key
+        os.environ["TAUCETI_CLAIM_OWNER"] = self.owner
         self.ctx.add_cleanup(self.release)
         self.start_heartbeat(key, claim_repo)
         return True
@@ -394,14 +413,18 @@ class Claims:
             self.release()
         key = f"author/{area}/{slug}"
         claim_repo = claims_repo()
-        claim_env = {**os.environ, "CLAIM_REPO": claim_repo}
+        self.owner = self._new_owner()
+        claim_env = {**os.environ, "CLAIM_REPO": claim_repo, "TAUCETI_CLAIM_OWNER": self.owner}
         self.lease_started = time.time()  # claim.sh dates the lease's expiry from no earlier than this
         rc = subprocess.run([CLAIM_SH, "acquire", key, str(CLAIM_TTL_S)], capture_output=True, env=claim_env).returncode
         if rc == 0:
             claim_outage.reached(self.cfg.state)
             self.held = (key, claim_repo)
+            os.environ["TAUCETI_CLAIM_OWNER"] = self.owner
             self.ctx.add_cleanup(self.release)
             self.start_heartbeat(key, claim_repo)
+        else:
+            self.owner = ""
         return rc
 
     def start_heartbeat(self, key: str, claim_repo: str) -> None:
@@ -417,6 +440,8 @@ class Claims:
                 "CLAIM_LEASE_STARTED": repr(self.lease_started or time.time()),
             }
         )
+        if self.owner:
+            env["TAUCETI_CLAIM_OWNER"] = self.owner
         if self.strict_owner and key.startswith("branch/"):
             env["TAUCETI_WORKER_ID"] = self.strict_owner
         self._hb = subprocess.Popen(cmd, pass_fds=[rfd], env=env)
@@ -459,6 +484,8 @@ class Claims:
         if self.held:
             key, claim_repo = self.held
             env = {**os.environ, "CLAIM_REPO": claim_repo}
+            if self.owner:
+                env["TAUCETI_CLAIM_OWNER"] = self.owner
             if self.strict_owner and key.startswith("branch/"):
                 env["TAUCETI_WORKER_ID"] = self.strict_owner
             try:
@@ -471,6 +498,8 @@ class Claims:
             self.held = None
             os.environ.pop("TAUCETI_CLAIM_KEY", None)
             os.environ.pop("TAUCETI_CLAIM_REPO", None)
+            os.environ.pop("TAUCETI_CLAIM_OWNER", None)
+            self.owner = ""
             from .bump_push import clear
 
             clear()
