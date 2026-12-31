@@ -1,0 +1,33 @@
+name: dbg
+on:
+  push:
+    branches: [grok/cursor-selection-dbg3]
+permissions:
+  contents: read
+jobs:
+  t:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      UV_PYTHON: "3.14"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+      - run: .github/scripts/tools-pin.sh apply
+      - run: uv sync
+      - run: uv run python tests/dashboard.py
+      - name: Verify the new test fails without the fix
+        run: |
+          set -euo pipefail
+          git checkout HEAD~2 -- tauceti_worker/tui.py
+          git diff --cached --stat HEAD
+          if uv run python tests/dashboard.py > /tmp/before.log 2>&1; then
+            cat /tmp/before.log
+            echo "Test unexpectedly passed without the fix"
+            exit 1
+          fi
+          cat /tmp/before.log
+          grep -F '[XX ] refresh keeps the worker selected during the load' /tmp/before.log
+          grep -F '[XX ] space after a refresh stops only the selected worker' /tmp/before.log
