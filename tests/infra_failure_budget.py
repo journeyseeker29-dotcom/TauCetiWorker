@@ -276,7 +276,10 @@ for message in (
             provider="codex",
         )
         check("Codex refresh failure exits unsuccessfully", rc, 1)
-        agents.note_codex_round_rejection(cfg, profile, profile, agents.take_last_agent_run())
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}):
+            agents.note_codex_round_rejection(cfg, profile, profile, agents.take_last_agent_run())
         try:
             wu._refund_infra_failure(w, CAND, "fix", KEYS)
         except NoProgress as error:
@@ -285,8 +288,6 @@ for message in (
             paused = False
         check("Codex refresh failure pauses the round", paused, True)
         check("Codex refresh failure refunds the saved counter", fresh(state).counters.read(KEYS[0]), 0)
-        from unittest.mock import patch
-
         with patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}):
             try:
                 agents.validate_codex_authoring_access(cfg, profile)
