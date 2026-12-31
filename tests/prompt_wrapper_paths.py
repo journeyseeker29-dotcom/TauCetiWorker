@@ -74,6 +74,7 @@ CALL_SITES = {
     "fix.md": FIXLIKE,
     "fix-ci.md": FIXLIKE,
     "rebase.md": FIXLIKE,
+    "rebase-findings.md": dict(PR=123),
     "bump.md": dict(FIXLIKE, SCOPE_POLICY="bump"),
     "lint-repair.md": dict(FIXLIKE, SCOPE_POLICY="lint-repair"),
     "local-verification.md": dict(SCOPE_POLICY="ordinary", LOCAL_CHECKS="/bin/tauceti-local-checks"),
@@ -94,12 +95,13 @@ CALL_SITES = {
         EXTRA_ROADMAP_PROMPT="",
         UMBRELLA="",
         TARGET_LIST="",
+        CLAIM_LEASE=28800,
         BIN="/bin",
         **VERIFY,
         **QUALITY,
     ),
 }
-NO_WRAPPER = {"overlap-scan.md", "pr-outcome.md", "local-verification.md"}
+NO_WRAPPER = {"overlap-scan.md", "pr-outcome.md", "local-verification.md", "rebase-findings.md"}
 # What each prompt must say about the quality pass, in either variant (see 7 below).
 QUALITY_PASS = {
     "roadmap.md": (
@@ -289,6 +291,69 @@ def main():
             text = fill_prompt(PROMPTS / "roadmap.md", **CALL_SITES["roadmap.md"])
         missing = [phrase for phrase in no_wait if phrase not in text]
         check(f"roadmap.md: never waits in-round for a landing (TAUCETI_VERIFY_HELPER={helper})", not missing)
+
+    # Authoring agents hand the finished change once to a reader with a fresh context, in either variant:
+    # after their own review and before the quality pass and the verification, which then see the final
+    # text. A CLI that cannot start a subagent goes on at once, and the closing report says which it was.
+    second_reader = (
+        "start a subagent with a\nfresh context (one that starts without this conversation, not a fork of it)",
+        "start exactly one, in\nthe foreground, and wait for its answer",
+        "Do not launch another agent CLI from the shell for this",
+        (
+            "> Start with `git status --short` and `git diff HEAD`. In a file that "
+            "already existed, judge only\n"
+            "> the declarations the diff adds or changes; the rest is context. Read "
+            "`/opt/rubrics/rubrics.md`, then each\n"
+            '> changed file once in full: <paths>.'
+        ),
+        (
+            "A wait that only times out is not a failure: wait again, up to about 12 "
+            "minutes, and do not\n"
+            'edit while the reader is still running.'
+        ),
+        "If there is nothing, answer `NO FINDINGS`.",
+        "Do not start a second\nreader.",
+        "go on at\nonce and take its place",
+        "whether a second reader ran (if not, why)",
+    )
+    reader_order = (
+        "- **`generality`**",
+        "Then have the change read once by a reader who lacks your context",
+        "has a `Quality pass:` block, run",
+        "Make only fixes you can justify against a rubric.",
+        "## Verify before pushing",
+    )
+    for helper in ("0", "1"):
+        environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_VERIFY_HELPER"}
+        environment["TAUCETI_VERIFY_HELPER"] = helper
+        with patch.dict(os.environ, environment, clear=True):
+            text = fill_prompt(PROMPTS / "roadmap.md", **CALL_SITES["roadmap.md"])
+        missing = [phrase for phrase in second_reader if phrase not in text]
+        check(f"roadmap.md: a fresh subagent reads the change once (TAUCETI_VERIFY_HELPER={helper})", not missing)
+        places = [text.find(phrase) for phrase in reader_order]
+        check(
+            f"roadmap.md: the second reader comes before the quality pass (TAUCETI_VERIFY_HELPER={helper})",
+            -1 not in places and places == sorted(places),
+        )
+
+    # Nothing renews the claim an authoring agent takes itself, so the prompt asks for the lease the
+    # worker computed (work_units.authoring_claim_lease; tests/roadmap_claim_namespace.py reads it
+    # back from the stored claim), and an agent that gives its target up releases it (issue 1400),
+    # in either variant.
+    for helper in ("0", "1"):
+        environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_VERIFY_HELPER"}
+        environment["TAUCETI_VERIFY_HELPER"] = helper
+        with patch.dict(os.environ, environment, clear=True):
+            text = fill_prompt(PROMPTS / "roadmap.md", **CALL_SITES["roadmap.md"])
+        lease = re.search(r'^ *"/bin/claim\.sh" acquire "author/<target-roadmap>/<slug>" (\d+)$', text, re.M)
+        check(
+            f"roadmap.md: the authoring claim asks for the worker's lease (TAUCETI_VERIFY_HELPER={helper})",
+            lease is not None and lease[1] == "28800" and "`28800` is the claim's lifetime in seconds" in text,
+        )
+        check(
+            f"roadmap.md: a target given up is released (TAUCETI_VERIFY_HELPER={helper})",
+            '"/bin/claim.sh" release "author/<target-roadmap>/<slug>"' in text,
+        )
 
     # 8) Agents run every check by default (TAUCETI_FULL_QUALITY unset or 1), and only the duplicate and
     # proof-length checks, declining the others, when the operator chose --not-full-quality
