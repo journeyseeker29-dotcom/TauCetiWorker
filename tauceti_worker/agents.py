@@ -309,8 +309,10 @@ def _without_usage_credentials(env: dict) -> dict:
     }
 
 
-def _codex_model_probe(cfg: Config, model: str) -> subprocess.CompletedProcess[str]:
-    """Make one read-only, ephemeral request that cannot mutate the authoring checkout."""
+def _codex_model_probe(cfg: Config, model: str, *, account: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Make one read-only, ephemeral request that cannot mutate the authoring checkout.
+
+    Raises Die instead when the login is not the ``account`` requested with --account."""
     cfg.state.mkdir(parents=True, exist_ok=True)
     env = _without_usage_credentials(dict(os.environ))
     env.pop("OPENAI_API_KEY", None)  # authoring is subscription-paced; probe that same account
@@ -335,6 +337,9 @@ def _codex_model_probe(cfg: Config, model: str) -> subprocess.CompletedProcess[s
     if _codex_store_setting(codex_dir(cfg.home) / "config.toml") == "file" and quota._codex_project_store() is None:
         command += ["-c", 'cli_auth_credentials_store="file"']
     command.append(_CODEX_MODEL_ACCESS_PROMPT)
+    # The login can change between any two probes, so --account is checked right before each one.
+    if account and (problem := quota.codex_account_problem(account)):
+        raise Die(f"codex model-access probe: {problem}")
     try:
         return run_process(
             command,
@@ -362,12 +367,12 @@ def _codex_probe_failure(model: str, result: subprocess.CompletedProcess[str]) -
     )
 
 
-def codex_model_accessible(cfg: Config, model: str) -> bool:
+def codex_model_accessible(cfg: Config, model: str, *, account: str | None = None) -> bool:
     """Whether Codex serves `model` to this account and CLI; NoProgress when the probe cannot tell."""
     # Reconfirm a rejection before reporting it. Both probes are trivial, read-only, and
     # checkout-independent; the real authoring prompt is still executed exactly once.
     for _ in range(2):
-        result = _codex_model_probe(cfg, model)
+        result = _codex_model_probe(cfg, model, account=account)
         if result.returncode == 0:
             return True
         if not _codex_model_unavailable(result.returncode, result.stdout or ""):
@@ -385,11 +390,15 @@ def codex_default_unavailable(model: str) -> str:
     )
 
 
-def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
+def resolve_codex_model_access(
+    cfg: Config, profile: AuthoringProfile, *, account: str | None = None
+) -> AuthoringProfile:
     """Resolve a default Codex profile along its fallback chain before the real task runs.
 
     Explicit model pins have no fallback and bypass this probe. A confirmed result is cached per worker
     and account; failures that might be transient are never cached and never cause a downgrade.
+    Raises NoProgress when the login changes during each of three rounds of probes, and Die when a probe
+    would run under a login that is not the ``account`` requested with --account.
     """
     fallbacks = profile.fallback_models
     if profile.provider != "codex" or not fallbacks:
@@ -417,7 +426,18 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
     ):
         selected_model = cached_selected
     else:
-        selected_model = next((model for model in chain[:-1] if codex_model_accessible(cfg, model)), chain[-1])
+        # If the login changed during the probes, we cannot tell which login each answer is from, so the
+        # answers are dropped and the current login is probed.
+        for _ in range(3):
+            selected_model = next(
+                (model for model in chain[:-1] if codex_model_accessible(cfg, model, account=account)), chain[-1]
+            )
+            probed_fp, fp = fp, Quota(cfg).codex_account_fingerprint()
+            if fp == probed_fp:
+                break
+            log("codex: the login changed during the model-access probes")
+        else:
+            raise NoProgress("the Codex login kept changing during the model-access probes; not launching authoring")
 
         if fp is not None:
             _record_codex_model_access(cfg, fp, profile, selected_model)
@@ -726,7 +746,7 @@ def _ensure_isolated_agy_auth(home: Path) -> None:
             except OSError:
                 pass
         if not copied:
-            kr_tok = _agy_keyring_token()
+            kr_tok = _agy_keyring_token(src_dir.parent if src_dir is not None else None)
             if kr_tok is not None:
                 try:
                     _write_agy_token_atomic(tok_dst, kr_tok)
@@ -1162,11 +1182,18 @@ def local_verification(policy: str, bubble: bool = False) -> str:
     """The shared verification rules and scope recipe every authoring/repair prompt embeds."""
     if policy not in {"ordinary", "full-lint", "lint-repair", "bump"}:
         raise Die(f"unknown local verification scope policy {policy!r}")
+    wait_ms = _codex_terminal_wait_ms()
+    codex_wait = (
+        "If Codex returns an execution session ID, wait on that session using "
+        f'`write_stdin` with `chars=""` and `yield_time_ms={wait_ms}` until it exits. '
+        f"If `exec` returns a cell ID, call `wait` with that `cell_id` and `yield_time_ms={wait_ms}`."
+    )
     if os.environ.get("TAUCETI_VERIFY_HELPER", "0") != "1":
         python = "/usr/bin/python3" if bubble else sys.executable
         return self_tested_guidance(policy) + fill_prompt(
             HERE / "prompts" / "local-verification.md",
             SCOPE_POLICY=policy,
+            CODEX_WAIT=codex_wait,
             LOCAL_CHECKS=f'"{python}" "{wrapper_bin(bubble)}/tauceti-local-checks"',
         )
     python = "/usr/bin/python3" if bubble else sys.executable
@@ -1182,7 +1209,7 @@ def local_verification(policy: str, bubble: bool = False) -> str:
         "Each foreground command may run up to the worker's command limit (an hour by default, never past "
         "the round); do not impose a ten-minute timeout. If one is stopped at the limit, rerun it: Lake keeps "
         "what it built and phase receipts keep what passed. "
-        "If Codex returns an execution session ID, keep waiting on that same session with write_stdin until it exits. "
+        f"{codex_wait} "
         "Write diagnostic logs and module lists outside the checkout (the helper already keeps logs in worker state). "
         "A failed/incomplete receipt is never green; do not spin on unchanged checks. "
         "Push work when it is ready: anything unpushed is discarded when the round ends. "
@@ -1498,6 +1525,12 @@ def _foreground_shell_env(deadline: float, limit_seconds: float | None = None) -
     }
 
 
+def _codex_terminal_wait_ms() -> str:
+    """Codex waits at most the smaller of the command limit and the time left in the round."""
+    deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE") or time.time() + 7200)
+    return _foreground_shell_env(deadline)["BASH_MAX_TIMEOUT_MS"]
+
+
 # Claude Code's Bash startup file (``CLAUDE_ENV_FILE``) for unattended agents: it keeps every command's
 # stdin at EOF, so a command that reads stdin by mistake (``grep pattern $(cat empty-list)``,
 # ``cat > file`` with no heredoc) ends at once instead of waiting out the shell limit. Claude's own
@@ -1525,12 +1558,42 @@ def prompt_on_stdin(prompt: str, profile: AuthoringProfile | str) -> bool:
     return provider in _STDIN_PROMPT_PROVIDERS and len(prompt.encode("utf-8", errors="replace")) > PROMPT_ARGV_LIMIT
 
 
+def validate_host_agent_credentials(profile: AuthoringProfile | str, env: dict) -> None:
+    """Recheck the selected native Claude file at launch; argv inspection remains side-effect free."""
+    if (
+        sys.platform != "darwin"
+        or _authoring_profile(profile).provider != "claude"
+        or claude_usage_credentials() is None
+        or env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+        or env.get("TAUCETI_CLAUDE_BILLING") == "api"
+        or env.get("TAUCETI_API_CONTEXT")
+    ):
+        return
+    from .quota import (
+        claude_file_credential_problem,
+        claude_file_keychain_problem,
+        claude_file_store_problem,
+        claude_saved_api_key_problem,
+    )
+
+    if problem := claude_file_store_problem(env):
+        raise NoProgress(problem)
+    if problem := claude_saved_api_key_problem(env.get("CLAUDE_CONFIG_DIR")):
+        raise NoProgress(problem)
+    directory = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude"
+    if problem := claude_file_credential_problem(directory / ".credentials.json", renewable=False):
+        raise NoProgress(problem)
+    if problem := claude_file_keychain_problem(env.get("CLAUDE_CONFIG_DIR"), env=env):
+        raise NoProgress(problem)
+
+
 def host_agent_launch(prompt: str, profile: AuthoringProfile | str) -> tuple[list[str], dict, str | None]:
     """``host_agent_argv`` plus the text to write on the agent's stdin: the prompt itself when it is
     too long for one argv string (``PROMPT_ARGV_LIMIT``), else None and the prompt stays in argv."""
     resolved = _authoring_profile(profile)
     on_stdin = prompt_on_stdin(prompt, resolved)
     argv, env = host_agent_argv(prompt, resolved, prompt_on_stdin=on_stdin)
+    validate_host_agent_credentials(resolved, env)
     if not on_stdin:
         return argv, env, None
     stdin_text = (
@@ -1539,6 +1602,14 @@ def host_agent_launch(prompt: str, profile: AuthoringProfile | str) -> tuple[lis
         else prompt
     )
     return argv, env, stdin_text
+
+
+def _codex_config_args(profile: AuthoringProfile) -> list[str]:
+    """The ``-c`` options of every host Codex launch. ``codex exec resume`` reads them from its own
+    command line and does not restore them from the session, so a resumed turn gets the same ones."""
+    args = ["-c", f'model_reasoning_effort="{profile.effort}"'] if profile.effort else []
+    args += ["-c", 'model_reasoning_summary="detailed"', "-c", "show_raw_agent_reasoning=false"]
+    return [*args, "-c", f"background_terminal_max_timeout={_codex_terminal_wait_ms()}"]
 
 
 def host_agent_argv(
@@ -1563,10 +1634,7 @@ def host_agent_argv(
         # Explicit model/effort flags are authoritative while preserving unrelated operator config
         # such as enterprise model providers, MCP servers, and notification hooks.
         env.pop("OPENAI_API_KEY", None)  # Codex rounds are paced against ChatGPT subscription usage
-        argv = ["codex", "exec", "--json", "--model", profile.model]
-        if profile.effort:
-            argv += ["-c", f'model_reasoning_effort="{profile.effort}"']
-        argv += ["-c", 'model_reasoning_summary="detailed"', "-c", "show_raw_agent_reasoning=false"]
+        argv = ["codex", "exec", "--json", "--model", profile.model, *_codex_config_args(profile)]
         argv += ["--sandbox", "danger-full-access", "--skip-git-repo-check", "-" if prompt_on_stdin else prompt]
     elif profile.provider == "kiro":
         # --model is mandatory: Kiro's Auto router is never allowed to choose on
@@ -1765,10 +1833,10 @@ def run_agent_host(
                 "--model",
                 profile.model,
                 "--dangerously-bypass-approvals-and-sandbox",
+                *_codex_config_args(profile),
+                resume,
+                "-" if stdin_text is not None else prompt,
             ]
-            if profile.effort:
-                argv += ["-c", f'model_reasoning_effort="{profile.effort}"']
-            argv += [resume, "-" if stdin_text is not None else prompt]
         elif profile.provider == "claude":
             argv += ["--resume", resume]
         elif profile.provider == "agy":
@@ -3345,32 +3413,68 @@ def _decode_agy_keyring_value(raw: str) -> str:
     return text
 
 
-def _agy_keyring_token() -> str | None:
-    """Read only Antigravity's OAuth token entry from the OS keyring when available."""
+# `agy` keeps its OAuth token in the OS keyring under service "gemini". A legacy Google sign-in uses
+# username "antigravity"; the unified sign-in of agy 1.6 (Google, Workspace or GCP) uses
+# "antigravity-unified" and marks itself with ~/.gemini/antigravity-unified-session.
+_AGY_KEYRING_USERS = ("antigravity", "antigravity-unified")
+_AGY_UNIFIED_SESSION_FLAG = "antigravity-unified-session"
+
+
+def _agy_keyring_users(gemini_dir: Path | None = None) -> tuple[str, ...]:
+    """Keyring usernames to try, the one the source login currently uses first."""
+    if gemini_dir is not None and _safe_exists(gemini_dir / _AGY_UNIFIED_SESSION_FLAG):
+        return tuple(reversed(_AGY_KEYRING_USERS))
+    return _AGY_KEYRING_USERS
+
+
+def _agy_keyring_lookup(gemini_dir: Path | None = None) -> tuple[str, str] | None:
+    """Return (username, OAuth JSON) of Antigravity's OS keyring entry when available.
+
+    `gemini_dir` is the source login's ~/.gemini; its unified-session flag decides which
+    username is tried first, so a stale entry from an earlier sign-in does not win while the
+    current one is readable. A missing keyring tool ends the lookup; a timeout or an unusable
+    entry moves on to the other username."""
     if sys.platform.startswith("linux"):
-        cmd = ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"]
         env = dict(os.environ)
         if not env.get("DBUS_SESSION_BUS_ADDRESS"):
             bus = Path(f"/run/user/{os.getuid()}/bus")
             if bus.exists():
                 env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+
+        def command(user: str) -> list[str]:
+            return ["secret-tool", "lookup", "service", "gemini", "username", user]
     elif sys.platform == "darwin":
-        cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
         env = None
+
+        def command(user: str) -> list[str]:
+            return ["security", "find-generic-password", "-s", "gemini", "-a", user, "-w"]
     else:
         return None
-    try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
+    for user in _agy_keyring_users(gemini_dir):
+        try:
+            proc = subprocess.run(command(user), env=env, capture_output=True, text=True, timeout=10)
+        except OSError:
+            return None
+        except subprocess.SubprocessError:
+            continue
+        if proc.returncode != 0:
+            continue
+        token = _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
+        if token is not None:
+            return user, token
+    return None
+
+
+def _agy_keyring_token(gemini_dir: Path | None = None) -> str | None:
+    """Read only Antigravity's OAuth token entry from the OS keyring when available."""
+    found = _agy_keyring_lookup(gemini_dir)
+    return found[1] if found is not None else None
 
 
 def _read_agy_oauth_token(cfg: Config) -> str | None:
     """Resolve Antigravity's OAuth JSON token file-first, falling back to OS keyring snapshot."""
-    token_file = _agy_source_auth_dir(cfg) / "antigravity-oauth-token"
+    auth_dir = _agy_source_auth_dir(cfg)
+    token_file = auth_dir / "antigravity-oauth-token"
     try:
         if token_file.is_file():
             parsed = _parse_agy_token_json(token_file.read_text(encoding="utf-8", errors="replace"))
@@ -3378,7 +3482,7 @@ def _read_agy_oauth_token(cfg: Config) -> str | None:
                 return parsed
     except OSError:
         pass
-    return _agy_keyring_token()
+    return _agy_keyring_token(auth_dir.parent)
 
 
 def _agy_token_remaining_seconds(raw: str) -> float | None:
@@ -3632,6 +3736,7 @@ def agent_inner_cmd(profile: AuthoringProfile | str) -> str:
         return (
             f"env OPENAI_API_KEY= ANTHROPIC_API_KEY= codex exec --json --model "
             f"{shlex.quote(profile.model)}{effort} -c {summary} -c {raw_reasoning} "
+            f"-c background_terminal_max_timeout={_codex_terminal_wait_ms()} "
             '--sandbox danger-full-access --skip-git-repo-check "$(cat /opt/round/prompt.txt)"'
         )
     if profile.provider == "agy":
@@ -3784,6 +3889,9 @@ def _stage_claude_creds_for_bubble(cfg: Config) -> Path | None:
     host review process. If the Keychain is unavailable, copy an existing configured credential file into
     the private directory as the same fallback the old in-place handoff provided.
 
+    With a usage login (claude_usage_credentials) the configured file is the agents' credential and is
+    staged without a Keychain password read or unlock.
+
     The caller owns and must remove the returned directory."""
     if sys.platform != "darwin":
         return None  # Linux/Windows: the configured file is the store; Bubble reads it directly
@@ -3794,7 +3902,21 @@ def _stage_claude_creds_for_bubble(cfg: Config) -> Path | None:
         shutil.rmtree(stale, ignore_errors=True)
 
     source = claude_dir(cfg.home) / ".credentials.json"
-    blob = _claude_keychain_creds_interactive()
+    if claude_usage_credentials() is not None:
+        from .quota import claude_file_credential_problem
+
+        if problem := claude_file_credential_problem(source, renewable=False):
+            raise Die(problem)
+        # The configured file is the agents' credential here; the Keychain item for the default config
+        # directory is at most the operator's own sign-in.
+        blob = _read_json_file(source)
+        oauth = blob.get("claudeAiOauth") if isinstance(blob, dict) else None
+        if not isinstance(oauth, dict) or not oauth.get("accessToken"):
+            raise Die(f"no Claude agent credentials to seed the bubble from {source}")
+        # This private copy cannot persist a renewal to the canonical source.
+        blob = {"claudeAiOauth": {key: value for key, value in oauth.items() if key != "refreshToken"}}
+    else:
+        blob = _claude_keychain_creds_interactive()
     if not (blob or {}).get("claudeAiOauth"):
         blob = _read_json_file(source)
         if (blob or {}).get("claudeAiOauth"):
