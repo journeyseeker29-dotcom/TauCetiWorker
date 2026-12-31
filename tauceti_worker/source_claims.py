@@ -175,7 +175,12 @@ def _main():
 
         with shared_github_environment():
             ttl = int(sys.argv[3]) if len(sys.argv) > 3 else CLAIM_TTL_S
-            claim = GitClaim(claims_repo(), sys.argv[2], os.environ["TAUCETI_WORKER_ID"], ttl)
+            claim = GitClaim(
+                claims_repo(),
+                sys.argv[2],
+                os.environ.get("TAUCETI_CLAIM_OWNER") or os.environ["TAUCETI_WORKER_ID"],
+                ttl,
+            )
             claim.script = str(script_path())
             return claim.command(sys.argv[1])
     source = load_source()

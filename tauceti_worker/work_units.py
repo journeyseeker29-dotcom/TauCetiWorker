@@ -436,7 +436,7 @@ def _claim_held_elsewhere(w, key: str, repository: str) -> bool:
             isinstance(lease, dict)
             and isinstance(lease.get("owner"), str)
             and lease["owner"]
-            and lease["owner"] != w.cfg.wid
+            and lease["owner"] != os.environ.get("TAUCETI_CLAIM_OWNER")
             and type(lease.get("expires_at")) is int
             and lease["expires_at"] > time.time()
         )

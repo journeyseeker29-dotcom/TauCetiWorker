@@ -34,7 +34,7 @@ fi
 
 REPO="${CLAIM_REPO:-${TAUCETI_REPO:-TauCetiProject/TauCeti}}"
 URL="https://github.com/$REPO"
-WID="${TAUCETI_WORKER_ID:-$(hostname)-$$}"
+WID="${TAUCETI_CLAIM_OWNER:-${TAUCETI_WORKER_ID:-$(hostname)-$$}}"
 # Use the fixed claim URL for strict operations even if another process changes origin.
 CLAIM_TARGET=origin
 if [[ "$WID" =~ ^import-[0-9a-f]{32}$ ]]; then CLAIM_TARGET="$URL"; fi

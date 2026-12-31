@@ -763,6 +763,89 @@ def rotating_keys_keep_the_outage_dated_from_its_first_failure():
         assert len(clock.warnings) == 1
 
 
+def same_worker_id_on_two_hosts_cannot_take_over_or_delete_lease():
+    """Two workers sharing TAUCETI_WORKER_ID=worker1 get distinct per-round claim owners (#1294)."""
+    import json as _json
+
+    from tauceti_worker import work_units as wu_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        bare = tmp / "claims.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+        gitdir_a = tmp / "cache-a.git"
+        gitdir_b = tmp / "cache-b.git"
+        gitconfig = tmp / "gitconfig"
+        gitconfig.write_text(
+            '[url "' + str(bare) + '"]' + chr(10) + chr(9) + "insteadOf = https://github.com/example/claims" + chr(10)
+        )
+        saved = os.environ.copy()
+        real_resolve = gh_mod._resolve_claims_repo
+        real_hb = round_mod.Claims.start_heartbeat
+        try:
+            os.environ["TAUCETI_WORKER_ID"] = "worker1"
+            os.environ["GIT_CONFIG_GLOBAL"] = str(gitconfig)
+            os.environ.pop("TAUCETI_CLAIM_OWNER", None)
+            os.environ.pop("TAUCETI_SOURCE_BINDING", None)
+            gh_mod._resolve_claims_repo = lambda: "example/claims"
+            round_mod.Claims.start_heartbeat = lambda self, key, repo: None
+
+            cfg_a = SimpleNamespace(wid="worker1", state=tmp / "state-a")
+            cfg_a.state.mkdir()
+            cfg_b = SimpleNamespace(wid="worker1", state=tmp / "state-b")
+            cfg_b.state.mkdir()
+
+            # Worker A acquires branch/777
+            os.environ["CLAIM_GITDIR"] = str(gitdir_a)
+            claims_a = round_mod.Claims(cfg_a, FakeContext())
+            assert claims_a.begin_branch_work(777, "a" * 40, "feat", "alice", "TauCeti") is True
+            owner_a = os.environ.get("TAUCETI_CLAIM_OWNER", "")
+            assert owner_a.startswith("worker1.") and owner_a != "worker1", f"expected unique owner, got {owner_a!r}"
+
+            # Pre-dispatch check on Worker B (same wid=worker1, no TAUCETI_CLAIM_OWNER) sees lease held elsewhere
+            os.environ.pop("TAUCETI_CLAIM_OWNER", None)
+            os.environ["CLAIM_GITDIR"] = str(gitdir_b)
+            worker_b = SimpleNamespace(
+                cfg=cfg_b, gh=SimpleNamespace(worker_capable=False), claim_hint_unavailable=False
+            )
+            assert wu_mod._claim_held_elsewhere(worker_b, "branch/777", "example/claims") is True
+
+            # Worker B with same TAUCETI_WORKER_ID=worker1 cannot take over branch/777
+            claims_b = round_mod.Claims(cfg_b, FakeContext())
+            assert claims_b.begin_branch_work(777, "a" * 40, "feat", "alice", "TauCeti") is False
+
+            # Worker B releasing with its own owner does not delete Worker A's lease
+            rel_env = {
+                **os.environ,
+                "CLAIM_REPO": "example/claims",
+                "CLAIM_GITDIR": str(gitdir_b),
+                "TAUCETI_CLAIM_OWNER": "worker1.otherhost",
+            }
+            subprocess.run([str(REPO / "scripts" / "claim.sh"), "release", "branch/777"], env=rel_env, check=True)
+            read_out = subprocess.run(
+                [str(REPO / "scripts" / "claim.sh"), "read", "branch/777"],
+                env={**os.environ, "CLAIM_REPO": "example/claims", "CLAIM_GITDIR": str(gitdir_a)},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            assert _json.loads(read_out)["owner"] == owner_a
+
+            # Same for author/ claims
+            os.environ["CLAIM_GITDIR"] = str(gitdir_a)
+            claims_a2 = round_mod.Claims(cfg_a, FakeContext())
+            assert claims_a2.begin_target_work("DemoArea", "target-1") == 0
+            os.environ.pop("TAUCETI_CLAIM_OWNER", None)
+            os.environ["CLAIM_GITDIR"] = str(gitdir_b)
+            claims_b2 = round_mod.Claims(cfg_b, FakeContext())
+            assert claims_b2.begin_target_work("DemoArea", "target-1") == 1
+        finally:
+            gh_mod._resolve_claims_repo = real_resolve
+            round_mod.Claims.start_heartbeat = real_hb
+            os.environ.clear()
+            os.environ.update(saved)
+
+
 fails = sum(
     check(name, case)
     for name, case in (
@@ -799,6 +882,10 @@ fails = sum(
         ("heartbeat child inherits the selected repository", heartbeat_child_uses_selected_repo),
         ("git-safe-push scopes its lease check to the selected repository", safe_push_scopes_claim_repo),
         ("the push and PR wrappers check the claim as its owner", wrappers_check_the_claim_as_its_owner),
+        (
+            "same worker id on two hosts cannot take over or delete a lease",
+            same_worker_id_on_two_hosts_cannot_take_over_or_delete_lease,
+        ),
         ("a heartbeat whose lease was taken reports it lost at once", heartbeat_lost_lease_cancels_at_once),
         (
             "a heartbeat retries renewal errors while the lease lasts",
