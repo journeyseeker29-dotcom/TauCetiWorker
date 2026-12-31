@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -72,6 +73,7 @@ from .agents import (
 from .config import (
     BranchLeaseUnavailable,
     ClaimCollision,
+    CodexAuthoringPaused,
     Config,
     Die,
     GitHubUnavailable,
@@ -487,6 +489,8 @@ class RoundOpts:
     # later tiers skip their branch work (and go on to reviews) even when no pause could be recorded.
     failed_branch_leases: set = dataclass_field(default_factory=set)
     defer_codex_access: bool = False
+    # Reasons authoring candidates were declined this round, shared by every source and tier.
+    codex_authoring_pauses: list | None = dataclass_field(default=None, repr=False)
 
     @property
     def agent_name(self) -> str:
@@ -840,6 +844,31 @@ def random_umbrella_area(w, umbrella: UmbrellaRound) -> str:
     return area
 
 
+def _decline_paused_codex(opts, error: CodexAuthoringPaused) -> None:
+    """During selection, decline a paused Codex candidate so that reviews and other work can still run."""
+    pauses = getattr(opts, "codex_authoring_pauses", None)
+    if pauses is None:
+        raise error
+    if not pauses:
+        log(f"{error}; selecting other work")
+    pauses.append(str(error))
+
+
+def _track_codex_pause(fn):
+    @functools.wraps(fn)
+    def wrapped(w, opts, *args, **kwargs):
+        if not isinstance(opts, RoundOpts) or opts.codex_authoring_pauses is not None:
+            return fn(w, opts, *args, **kwargs)
+        opts.codex_authoring_pauses = []
+        try:
+            return fn(w, opts, *args, **kwargs)
+        finally:
+            opts.codex_authoring_pauses = None
+
+    return wrapped
+
+
+@_track_codex_pause
 def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_survey=None) -> int:
     from .worker_sources import enabled
 
@@ -1254,11 +1283,15 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
                 reason = "account authoring limit reached" if at_limit() else "open PR count incomplete"
                 log(f"Fleet roadmap focus: {reason}; selecting global maintenance")
                 return run_round(w, opts, use_fleet_focus=False)
+            if pauses := getattr(opts, "codex_authoring_pauses", None):
+                raise CodexAuthoringPaused(pauses[0])
             if claim_collision or w.selection_changed:
                 reason = "at the PR limit" if at_limit() else "while the open PR count is incomplete"
                 raise ClaimCollision(f"authoring paused {reason}; available maintenance is claimed by peers")
             from .account_pressure import authoring_wait
 
+            if pauses := getattr(opts, "codex_authoring_pauses", None):
+                raise CodexAuthoringPaused(pauses[0])
             complete = getattr(sv, "open_count_complete", True)
             raise NoProgress(authoring_wait(sv.n_mine_open, sv.max_open_prs, complete=complete))
         if global_pick:
@@ -1275,6 +1308,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             return rc
 
     scope = f"--only={','.join(opts.only) or '(all)'}"
+    if pauses := getattr(opts, "codex_authoring_pauses", None):
+        raise CodexAuthoringPaused(pauses[0])
     if targets:
         # focus_prs explains every target it left with no candidate, but a target whose candidate was
         # OFFERED to dispatch and turned down (a peer holds its claim, or progress's fresh re-check
@@ -2204,6 +2239,10 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     if stage == "review" and c.close_at_review_cap:
         return _close_review_capped_pr(w, sv, c, explicit=explicit)
     profile = _effective_authoring_profile(opts) if stage != "review" else None
+    # Audits launch opts.work_model directly, which can differ from the authoring pin.
+    audit_codex = None
+    if stage == "audit" and profile and profile.provider == "codex":
+        audit_codex = replace(resolve_authoring_profile(opts.work_model), fallback_models=())
     kiro_probe_profile = profile
     if stage == "review" and opts.work_model == "kiro":
         kiro_probe_profile = resolve_authoring_profile("kiro", cli_model=_kiro_review_model("kiro"))
@@ -2263,11 +2302,18 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     if os.environ.get("TAUCETI_FLEET_ADMISSION_FILE") and (reason := admission_reason(w.cfg.wid)):
         raise admission_failure(reason, state="waiting-capacity")
     if profile and profile.provider == "codex":
-        if stage in ("progress", "overlap-scan"):
-            # These stages can publish verified retained results without an authoring model.
-            opts = replace(opts, defer_codex_access=True)
-        else:
-            _prepare_codex_authoring(w.cfg, opts)
+        try:
+            if stage in ("progress", "overlap-scan"):
+                # These stages can publish verified retained results without an authoring model.
+                opts = replace(opts, defer_codex_access=True)
+            elif stage == "audit":
+                if audit_codex is not None and audit_codex.provider == "codex":
+                    validate_codex_authoring_access(w.cfg, audit_codex)
+            else:
+                _prepare_codex_authoring(w.cfg, opts)
+        except CodexAuthoringPaused as error:
+            _decline_paused_codex(opts, error)
+            return None
     if profile and profile.provider == "claude" and profile.fallback_models:
         opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)
         opts.claude_default_profile = profile
@@ -2358,21 +2404,36 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 raise
             raise admission_failure(str(error)) from None
         codex_profile = None
-        if profile and profile.provider == "codex":
+        if stage == "audit":
+            if audit_codex is not None and audit_codex.provider == "codex":
+                codex_profile = audit_codex
+        elif profile and profile.provider == "codex":
             codex_profile = getattr(opts, "codex_default_profile", None) or profile
         claude_default = getattr(opts, "claude_default_profile", None) if profile else None
         if codex_profile is not None or claude_default is not None:
             take_last_agent_run()  # a refusal left by an earlier run is not this round's
+        deferred_pause = None
         try:
             rc = _run_github_stage(stage, fn, w, sv, c, opts, bubble)
+        except CodexAuthoringPaused as error:
+            if getattr(opts, "codex_authoring_pauses", None) is None:
+                raise
+            deferred_pause = error
+            rc = None
         finally:
             last_run = take_last_agent_run()
             if codex_profile is not None:
                 note_codex_round_rejection(
-                    w.cfg, codex_profile, getattr(opts, "authoring_profile", None) or profile, last_run
+                    w.cfg,
+                    codex_profile,
+                    codex_profile if stage == "audit" else getattr(opts, "authoring_profile", None) or profile,
+                    last_run,
                 )
             if claude_default is not None:
                 note_claude_round_rejection(w.cfg, claude_default, opts.authoring_profile, last_run)
+    if deferred_pause is not None:
+        _decline_paused_codex(opts, deferred_pause)
+        return None
     if c.pr and stage in FILE_CHANGE_STAGES:
         pre = c.progress
         if pre is not None:

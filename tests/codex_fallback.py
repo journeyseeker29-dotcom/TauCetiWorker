@@ -531,7 +531,7 @@ def same_account_access_recheck():
                 "account": login,
                 "rc": 1,
                 "saw_work": False,
-                "terminal_failure": json.dumps({"status": 401, "error": {"message": "expired access token"}}),
+                "terminal_failure": PLAIN_UNSUPPORTED,
             }
             tc.agents.note_codex_round_rejection(cfg, profile, selected, refusal)
             cached = tc.resolve_codex_model_access(cfg, profile)
