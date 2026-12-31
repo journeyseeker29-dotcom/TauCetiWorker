@@ -2239,10 +2239,6 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     if stage == "review" and c.close_at_review_cap:
         return _close_review_capped_pr(w, sv, c, explicit=explicit)
     profile = _effective_authoring_profile(opts) if stage != "review" else None
-    # Audits launch opts.work_model directly, which can differ from the authoring pin.
-    audit_codex = None
-    if stage == "audit" and profile and profile.provider == "codex":
-        audit_codex = replace(resolve_authoring_profile(opts.work_model), fallback_models=())
     kiro_probe_profile = profile
     if stage == "review" and opts.work_model == "kiro":
         kiro_probe_profile = resolve_authoring_profile("kiro", cli_model=_kiro_review_model("kiro"))
@@ -2306,9 +2302,6 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             if stage in ("progress", "overlap-scan"):
                 # These stages can publish verified retained results without an authoring model.
                 opts = replace(opts, defer_codex_access=True)
-            elif stage == "audit":
-                if audit_codex is not None and audit_codex.provider == "codex":
-                    validate_codex_authoring_access(w.cfg, audit_codex)
             else:
                 _prepare_codex_authoring(w.cfg, opts)
         except CodexAuthoringPaused as error:
@@ -2404,10 +2397,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 raise
             raise admission_failure(str(error)) from None
         codex_profile = None
-        if stage == "audit":
-            if audit_codex is not None and audit_codex.provider == "codex":
-                codex_profile = audit_codex
-        elif profile and profile.provider == "codex":
+        if profile and profile.provider == "codex":
             codex_profile = getattr(opts, "codex_default_profile", None) or profile
         claude_default = getattr(opts, "claude_default_profile", None) if profile else None
         if codex_profile is not None or claude_default is not None:
@@ -2424,10 +2414,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
             last_run = take_last_agent_run()
             if codex_profile is not None:
                 note_codex_round_rejection(
-                    w.cfg,
-                    codex_profile,
-                    codex_profile if stage == "audit" else getattr(opts, "authoring_profile", None) or profile,
-                    last_run,
+                    w.cfg, codex_profile, getattr(opts, "authoring_profile", None) or profile, last_run
                 )
             if claude_default is not None:
                 note_claude_round_rejection(w.cfg, claude_default, opts.authoring_profile, last_run)

@@ -58,7 +58,7 @@ class PausedAuthoring(unittest.TestCase):
         )
         self.pinned = agents.resolve_authoring_profile("codex", cli_model="gpt-6.3-astra")
         self.opts = wu.RoundOpts(
-            only=["rebase", "fix", "review", "audit"],
+            only=["rebase", "fix", "review"],
             agent="codex",
             work_model="codex",
             sandbox_host=True,
@@ -98,16 +98,6 @@ class PausedAuthoring(unittest.TestCase):
 
         def run_stage(stage, fn, w, sv, c, opts, bubble):
             self.calls.append((stage, c.pr))
-            if stage == "audit":
-                agents._LAST_AGENT_RUN = {
-                    "provider": "codex",
-                    "account": Quota(self.cfg).codex_account_fingerprint(),
-                    "rc": 1,
-                    "saw_work": False,
-                    "terminal_failure": "Your access token could not be refreshed. Please log out and sign in again.",
-                    "terminal_failure_final": True,
-                }
-                return 1
             return 0
 
         self.stack.enter_context(patch.object(wu, "_run_github_stage", side_effect=run_stage))
@@ -141,17 +131,6 @@ class PausedAuthoring(unittest.TestCase):
         self.assertIsInstance(result, NoProgress)
         self.assertIn("authoring paused until the access recheck", str(result))
         self.assertEqual(self.calls, [])
-
-    def test_refused_audit_pauses_the_model_the_audit_ran(self):
-        audit_model = agents.resolve_authoring_profile("codex").model
-        self.assertNotEqual(audit_model, self.pinned.model)
-        self.round([("audit", 0)])
-        self.assertEqual(self.calls, [("audit", 0)])
-        saved = json.loads((self.cfg.quota_cache / "codex-authoring-refusal.json").read_text())
-        self.assertEqual(saved["model"], audit_model)
-        agents.validate_codex_authoring_access(self.cfg, self.pinned)
-        with self.assertRaisesRegex(NoProgress, "authoring paused"):
-            agents.validate_codex_authoring_access(self.cfg, agents.resolve_authoring_profile("codex"))
 
 
 if __name__ == "__main__":

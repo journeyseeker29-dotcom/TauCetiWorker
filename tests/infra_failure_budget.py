@@ -268,16 +268,18 @@ for message in (
         jsonl = "\n".join(map(json.dumps, events))
         env = dict(os.environ, CODEX_HOME=str(home / ".codex"))
         w.counters.incr(KEYS[0])
-        rc = agents.run_agent_proc(
-            [sys.executable, "-c", f"print({jsonl!r}); raise SystemExit(1)"],
-            env=env,
-            logdir=Path(state) / "logs",
-            label="agent-codex",
-            provider="codex",
-        )
-        check("Codex refresh failure exits unsuccessfully", rc, 1)
         from unittest.mock import patch
 
+        with patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}):
+            rc = agents.run_agent_proc(
+                [sys.executable, "-c", f"print({jsonl!r}); raise SystemExit(1)"],
+                env=env,
+                logdir=Path(state) / "logs",
+                label="agent-codex",
+                provider="codex",
+                quota_cfg=cfg,
+            )
+        check("Codex refresh failure exits unsuccessfully", rc, 1)
         with patch.dict(os.environ, {"CODEX_HOME": str(home / ".codex")}):
             agents.note_codex_round_rejection(cfg, profile, profile, agents.take_last_agent_run())
         try:
