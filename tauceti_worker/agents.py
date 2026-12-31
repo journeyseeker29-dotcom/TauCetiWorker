@@ -32,7 +32,7 @@ if TYPE_CHECKING:  # annotations only; importing at runtime would invert the lay
 
 from . import build_caches, claim_outage
 from .agy_oauth_proxy import AGY_OAUTH_NO_PROXY, AgyOAuthMailboxProxy, AgyOAuthProxy, start_agy_oauth_proxy
-from .config import Config, Die, GitHubUnavailable, NoProgress, full_quality, log, warn_red
+from .config import CodexAuthoringPaused, Config, Die, GitHubUnavailable, NoProgress, full_quality, log, warn_red
 from .constants import (
     AGY_AUTHORING_FALLBACK_MODELS,
     AGY_CMD,
@@ -260,10 +260,32 @@ def _codex_error_details(transcript: str) -> tuple[int | None, str | None, str |
     return None, None, None
 
 
+# Codex 0.169.1, login/src/auth/manager.rs: the terminal errors when a login cannot be renewed.
+_CODEX_REFRESH_FAILURES = frozenset(
+    {
+        "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+        "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+        "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.",
+        "Your access token could not be refreshed. Please log out and sign in again.",
+        "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+    }
+)
+
+
+def _codex_credential(cfg: Config) -> str | None:
+    from .quota import Quota as CredentialQuota
+
+    return CredentialQuota(cfg).codex_credential_fingerprint()
+
+
 def _codex_payload_details(payload) -> tuple[int | None, str | None, str | None] | None:
     """Decode one Codex error payload into its HTTP status, message and error code."""
     if not isinstance(payload, str):
         return None
+    if payload.startswith("unexpected status 401 Unauthorized:"):
+        return 401, "Unauthorized", None
+    if payload.strip() in _CODEX_REFRESH_FAILURES:
+        return 401, "Unauthorized", None
     if _CODEX_PLAIN_MODEL_ERROR.fullmatch(payload.strip()):
         return None, payload.strip(), "model_not_found"
     try:
@@ -309,8 +331,10 @@ def _without_usage_credentials(env: dict) -> dict:
     }
 
 
-def _codex_model_probe(cfg: Config, model: str) -> subprocess.CompletedProcess[str]:
-    """Make one read-only, ephemeral request that cannot mutate the authoring checkout."""
+def _codex_model_probe(cfg: Config, model: str, *, account: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Make one read-only, ephemeral request that cannot mutate the authoring checkout.
+
+    Raises Die instead when the login is not the ``account`` requested with --account."""
     cfg.state.mkdir(parents=True, exist_ok=True)
     env = _without_usage_credentials(dict(os.environ))
     env.pop("OPENAI_API_KEY", None)  # authoring is subscription-paced; probe that same account
@@ -335,6 +359,9 @@ def _codex_model_probe(cfg: Config, model: str) -> subprocess.CompletedProcess[s
     if _codex_store_setting(codex_dir(cfg.home) / "config.toml") == "file" and quota._codex_project_store() is None:
         command += ["-c", 'cli_auth_credentials_store="file"']
     command.append(_CODEX_MODEL_ACCESS_PROMPT)
+    # The login can change between any two probes, so --account is checked right before each one.
+    if account and (problem := quota.codex_account_problem(account)):
+        raise Die(f"codex model-access probe: {problem}")
     try:
         return run_process(
             command,
@@ -362,12 +389,12 @@ def _codex_probe_failure(model: str, result: subprocess.CompletedProcess[str]) -
     )
 
 
-def codex_model_accessible(cfg: Config, model: str) -> bool:
+def codex_model_accessible(cfg: Config, model: str, *, account: str | None = None) -> bool:
     """Whether Codex serves `model` to this account and CLI; NoProgress when the probe cannot tell."""
     # Reconfirm a rejection before reporting it. Both probes are trivial, read-only, and
     # checkout-independent; the real authoring prompt is still executed exactly once.
     for _ in range(2):
-        result = _codex_model_probe(cfg, model)
+        result = _codex_model_probe(cfg, model, account=account)
         if result.returncode == 0:
             return True
         if not _codex_model_unavailable(result.returncode, result.stdout or ""):
@@ -385,11 +412,15 @@ def codex_default_unavailable(model: str) -> str:
     )
 
 
-def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> AuthoringProfile:
+def resolve_codex_model_access(
+    cfg: Config, profile: AuthoringProfile, *, account: str | None = None
+) -> AuthoringProfile:
     """Resolve a default Codex profile along its fallback chain before the real task runs.
 
     Explicit model pins have no fallback and bypass this probe. A confirmed result is cached per worker
     and account; failures that might be transient are never cached and never cause a downgrade.
+    Raises NoProgress when the login changes during each of three rounds of probes, and Die when a probe
+    would run under a login that is not the ``account`` requested with --account.
     """
     fallbacks = profile.fallback_models
     if profile.provider != "codex" or not fallbacks:
@@ -417,10 +448,24 @@ def resolve_codex_model_access(cfg: Config, profile: AuthoringProfile) -> Author
     ):
         selected_model = cached_selected
     else:
-        selected_model = next((model for model in chain[:-1] if codex_model_accessible(cfg, model)), chain[-1])
+        # If the login changed during the probes, we cannot tell which login each answer is from, so the
+        # answers are dropped and the current login is probed.
+        for _ in range(3):
+            probe_started_at = time.time()
+            selected_model = next(
+                (model for model in chain[:-1] if codex_model_accessible(cfg, model, account=account)), chain[-1]
+            )
+            probed_fp, fp = fp, Quota(cfg).codex_account_fingerprint()
+            if fp == probed_fp:
+                break
+            log("codex: the login changed during the model-access probes")
+        else:
+            raise NoProgress("the Codex login kept changing during the model-access probes; not launching authoring")
 
         if fp is not None:
             _record_codex_model_access(cfg, fp, profile, selected_model)
+            if selected_model != chain[-1]:  # the final fallback is selected without a probe
+                _retire_codex_authoring_refusal(cfg, fp, selected_model, probe_started_at)
 
     if selected_model == profile.model:
         return replace(profile, fallback_models=())
@@ -455,6 +500,54 @@ def _refused_login(run: dict, current: str | None, cache_path: Path, *, fallback
     return fp
 
 
+CODEX_AUTHORING_ACCESS_REFUSED = "Codex refused authoring access before doing work"
+
+
+def _codex_authoring_refusal(run: dict | None) -> tuple[int | None, str | None, str | None] | None:
+    if not run or run.get("provider") != "codex" or not run.get("rc") or run.get("saw_work"):
+        return None
+    details = _codex_payload_details(run.get("terminal_failure"))
+    if details and (details[0] == 401 or _codex_model_rejected(*details)):
+        return details
+    return None
+
+
+def _retire_codex_authoring_refusal(cfg: Config, fp: str, model: str, probe_started_at: float) -> None:
+    """A positive probe for this login and model supersedes a refusal recorded before it started."""
+    path = cfg.quota_cache / "codex-authoring-refusal.json"
+    refusal = _read_json_file(path)
+    if not isinstance(refusal, dict) or refusal.get("fp") != fp or refusal.get("model") != model:
+        return
+    until = refusal.get("until")
+    if type(until) not in (int, float) or not until < probe_started_at + CODEX_MODEL_ACCESS_TTL:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        warn_red(f"codex: could not clear the authoring pause after a successful probe: {error}")
+
+
+def validate_codex_authoring_access(cfg: Config, profile: AuthoringProfile) -> None:
+    """Pause only the Codex model and login that rejected a previous authoring round."""
+    refusal = _read_json_file(cfg.quota_cache / "codex-authoring-refusal.json")
+    if not isinstance(refusal, dict) or refusal.get("model") != profile.model:
+        return
+    until = refusal.get("until")
+    if not isinstance(until, (int, float)) or not time.time() < until:
+        return
+    login = Quota(cfg).codex_account_fingerprint()
+    if login is not None and refusal.get("fp") == login:
+        credential = refusal.get("credential")
+        if credential is not None:
+            current = _codex_credential(cfg)
+            if current is not None and current != credential:
+                # The operator signed in again, or the credential was renewed, after a login refusal.
+                return
+        raise CodexAuthoringPaused(
+            f"codex: {profile.model} rejected this login; authoring paused until the access recheck"
+        )
+
+
 def note_codex_round_rejection(
     cfg: Config, profile: AuthoringProfile, selected: AuthoringProfile, run: dict | None
 ) -> None:
@@ -464,10 +557,8 @@ def note_codex_round_rejection(
     model the host CLI accepts. ``profile`` is the unresolved default, ``selected`` what the round ran,
     and ``run`` the round's ``take_last_agent_run()`` record.
     """
-    if not run or run.get("provider") != "codex" or not run.get("rc") or run.get("saw_work"):
-        return
-    details = _codex_payload_details(run.get("terminal_failure"))
-    if not details or not _codex_model_rejected(*details):
+    details = _codex_authoring_refusal(run)
+    if details is None:
         return
     detail = details[1] or details[2] or f"HTTP {details[0]}"
     chain = (profile.model, *profile.fallback_models)
@@ -475,8 +566,25 @@ def note_codex_round_rejection(
         idx = chain.index(selected.model)
     except ValueError:
         idx = len(chain) - 1
-    if idx >= len(chain) - 1:
-        warn_red(f"codex: the authoring round rejected the fallback model {selected.model} ({detail})")
+    if details[0] == 401 or idx >= len(chain) - 1:
+        fp = _refused_login(
+            run, Quota(cfg).codex_account_fingerprint(), cfg.quota_cache / "codex-model-access.json", fallback=False
+        )
+        if fp is not None:
+            try:
+                cfg.quota_cache.mkdir(parents=True, exist_ok=True)
+                saved = {"fp": fp, "model": selected.model, "until": time.time() + CODEX_MODEL_ACCESS_TTL}
+                if details[0] == 401:
+                    credential = run.get("credential") if run and "credential" in run else _codex_credential(cfg)
+                    if credential is not None:
+                        saved["credential"] = credential
+                _write_json_atomic(cfg.quota_cache / "codex-authoring-refusal.json", saved)
+            except OSError as error:
+                warn_red(f"codex: could not save the authoring pause: {error}")
+            else:
+                warn_red(f"codex: {selected.model} rejected this login ({detail}); pausing authoring for this model")
+                return
+        warn_red(f"codex: the authoring round rejected {selected.model} ({detail})")
         return
     next_model = chain[idx + 1]
     fp = _refused_login(
@@ -726,7 +834,7 @@ def _ensure_isolated_agy_auth(home: Path) -> None:
             except OSError:
                 pass
         if not copied:
-            kr_tok = _agy_keyring_token()
+            kr_tok = _agy_keyring_token(src_dir.parent if src_dir is not None else None)
             if kr_tok is not None:
                 try:
                     _write_agy_token_atomic(tok_dst, kr_tok)
@@ -1525,12 +1633,42 @@ def prompt_on_stdin(prompt: str, profile: AuthoringProfile | str) -> bool:
     return provider in _STDIN_PROMPT_PROVIDERS and len(prompt.encode("utf-8", errors="replace")) > PROMPT_ARGV_LIMIT
 
 
+def validate_host_agent_credentials(profile: AuthoringProfile | str, env: dict) -> None:
+    """Recheck the selected native Claude file at launch; argv inspection remains side-effect free."""
+    if (
+        sys.platform != "darwin"
+        or _authoring_profile(profile).provider != "claude"
+        or claude_usage_credentials() is None
+        or env.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+        or env.get("TAUCETI_CLAUDE_BILLING") == "api"
+        or env.get("TAUCETI_API_CONTEXT")
+    ):
+        return
+    from .quota import (
+        claude_file_credential_problem,
+        claude_file_keychain_problem,
+        claude_file_store_problem,
+        claude_saved_api_key_problem,
+    )
+
+    if problem := claude_file_store_problem(env):
+        raise NoProgress(problem)
+    if problem := claude_saved_api_key_problem(env.get("CLAUDE_CONFIG_DIR")):
+        raise NoProgress(problem)
+    directory = Path(env["CLAUDE_CONFIG_DIR"]) if env.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude"
+    if problem := claude_file_credential_problem(directory / ".credentials.json", renewable=False):
+        raise NoProgress(problem)
+    if problem := claude_file_keychain_problem(env.get("CLAUDE_CONFIG_DIR"), env=env):
+        raise NoProgress(problem)
+
+
 def host_agent_launch(prompt: str, profile: AuthoringProfile | str) -> tuple[list[str], dict, str | None]:
     """``host_agent_argv`` plus the text to write on the agent's stdin: the prompt itself when it is
     too long for one argv string (``PROMPT_ARGV_LIMIT``), else None and the prompt stays in argv."""
     resolved = _authoring_profile(profile)
     on_stdin = prompt_on_stdin(prompt, resolved)
     argv, env = host_agent_argv(prompt, resolved, prompt_on_stdin=on_stdin)
+    validate_host_agent_credentials(resolved, env)
     if not on_stdin:
         return argv, env, None
     stdin_text = (
@@ -2126,6 +2264,7 @@ def run_agent_proc(
         ),
     )
     authoring_account = None
+    authoring_credential = None
     tail: deque[str] = deque(maxlen=20)
 
     def write_rendered(destination, rendered: str) -> None:
@@ -2139,7 +2278,7 @@ def run_agent_proc(
         tail.extend(rendered.splitlines())
 
     def run_rendered(destination) -> int:
-        nonlocal authoring_account
+        nonlocal authoring_account, authoring_credential
         if cancel_event is not None and cancel_event.is_set():
             raise NoProgress("shared lease lost before agent launch")
         from .fleet_capacity import check_launch_admission
@@ -2156,6 +2295,8 @@ def run_agent_proc(
                 authoring_account = (
                     quota.claude_account_fingerprint() if provider == "claude" else quota.codex_account_fingerprint()
                 )
+                if provider == "codex":
+                    authoring_credential = _codex_credential(quota_cfg)
         stack = contextlib.ExitStack()
         try:
             proc = stack.enter_context(
@@ -2267,6 +2408,7 @@ def run_agent_proc(
         _LAST_AGENT_RUN = {
             "provider": provider,
             "account": authoring_account,  # Claude and Codex: the fingerprint of the login at launch
+            **({"credential": authoring_credential} if authoring_credential is not None else {}),
             "rc": rc,
             "saw_work": renderer.saw_work,
             "session": renderer.session_id,
@@ -2290,6 +2432,8 @@ def run_agent_proc(
             return None
         classification_text = "\n".join(tail)
         if renderer.terminal_failure_final and renderer.terminal_failure_text:
+            if _codex_authoring_refusal(_LAST_AGENT_RUN) is not None:
+                return CODEX_AUTHORING_ACCESS_REFUSED
             classification_text = renderer.terminal_failure_text
         reason = classify_agent_failure(classification_text)
         if reason == "provider credit balance exhausted" and not all(
@@ -3345,32 +3489,68 @@ def _decode_agy_keyring_value(raw: str) -> str:
     return text
 
 
-def _agy_keyring_token() -> str | None:
-    """Read only Antigravity's OAuth token entry from the OS keyring when available."""
+# `agy` keeps its OAuth token in the OS keyring under service "gemini". A legacy Google sign-in uses
+# username "antigravity"; the unified sign-in of agy 1.6 (Google, Workspace or GCP) uses
+# "antigravity-unified" and marks itself with ~/.gemini/antigravity-unified-session.
+_AGY_KEYRING_USERS = ("antigravity", "antigravity-unified")
+_AGY_UNIFIED_SESSION_FLAG = "antigravity-unified-session"
+
+
+def _agy_keyring_users(gemini_dir: Path | None = None) -> tuple[str, ...]:
+    """Keyring usernames to try, the one the source login currently uses first."""
+    if gemini_dir is not None and _safe_exists(gemini_dir / _AGY_UNIFIED_SESSION_FLAG):
+        return tuple(reversed(_AGY_KEYRING_USERS))
+    return _AGY_KEYRING_USERS
+
+
+def _agy_keyring_lookup(gemini_dir: Path | None = None) -> tuple[str, str] | None:
+    """Return (username, OAuth JSON) of Antigravity's OS keyring entry when available.
+
+    `gemini_dir` is the source login's ~/.gemini; its unified-session flag decides which
+    username is tried first, so a stale entry from an earlier sign-in does not win while the
+    current one is readable. A missing keyring tool ends the lookup; a timeout or an unusable
+    entry moves on to the other username."""
     if sys.platform.startswith("linux"):
-        cmd = ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"]
         env = dict(os.environ)
         if not env.get("DBUS_SESSION_BUS_ADDRESS"):
             bus = Path(f"/run/user/{os.getuid()}/bus")
             if bus.exists():
                 env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+
+        def command(user: str) -> list[str]:
+            return ["secret-tool", "lookup", "service", "gemini", "username", user]
     elif sys.platform == "darwin":
-        cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
         env = None
+
+        def command(user: str) -> list[str]:
+            return ["security", "find-generic-password", "-s", "gemini", "-a", user, "-w"]
     else:
         return None
-    try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
+    for user in _agy_keyring_users(gemini_dir):
+        try:
+            proc = subprocess.run(command(user), env=env, capture_output=True, text=True, timeout=10)
+        except OSError:
+            return None
+        except subprocess.SubprocessError:
+            continue
+        if proc.returncode != 0:
+            continue
+        token = _parse_agy_token_json(_decode_agy_keyring_value(proc.stdout))
+        if token is not None:
+            return user, token
+    return None
+
+
+def _agy_keyring_token(gemini_dir: Path | None = None) -> str | None:
+    """Read only Antigravity's OAuth token entry from the OS keyring when available."""
+    found = _agy_keyring_lookup(gemini_dir)
+    return found[1] if found is not None else None
 
 
 def _read_agy_oauth_token(cfg: Config) -> str | None:
     """Resolve Antigravity's OAuth JSON token file-first, falling back to OS keyring snapshot."""
-    token_file = _agy_source_auth_dir(cfg) / "antigravity-oauth-token"
+    auth_dir = _agy_source_auth_dir(cfg)
+    token_file = auth_dir / "antigravity-oauth-token"
     try:
         if token_file.is_file():
             parsed = _parse_agy_token_json(token_file.read_text(encoding="utf-8", errors="replace"))
@@ -3378,7 +3558,7 @@ def _read_agy_oauth_token(cfg: Config) -> str | None:
                 return parsed
     except OSError:
         pass
-    return _agy_keyring_token()
+    return _agy_keyring_token(auth_dir.parent)
 
 
 def _agy_token_remaining_seconds(raw: str) -> float | None:
@@ -3784,6 +3964,9 @@ def _stage_claude_creds_for_bubble(cfg: Config) -> Path | None:
     host review process. If the Keychain is unavailable, copy an existing configured credential file into
     the private directory as the same fallback the old in-place handoff provided.
 
+    With a usage login (claude_usage_credentials) the configured file is the agents' credential and is
+    staged without a Keychain password read or unlock.
+
     The caller owns and must remove the returned directory."""
     if sys.platform != "darwin":
         return None  # Linux/Windows: the configured file is the store; Bubble reads it directly
@@ -3794,7 +3977,21 @@ def _stage_claude_creds_for_bubble(cfg: Config) -> Path | None:
         shutil.rmtree(stale, ignore_errors=True)
 
     source = claude_dir(cfg.home) / ".credentials.json"
-    blob = _claude_keychain_creds_interactive()
+    if claude_usage_credentials() is not None:
+        from .quota import claude_file_credential_problem
+
+        if problem := claude_file_credential_problem(source, renewable=False):
+            raise Die(problem)
+        # The configured file is the agents' credential here; the Keychain item for the default config
+        # directory is at most the operator's own sign-in.
+        blob = _read_json_file(source)
+        oauth = blob.get("claudeAiOauth") if isinstance(blob, dict) else None
+        if not isinstance(oauth, dict) or not oauth.get("accessToken"):
+            raise Die(f"no Claude agent credentials to seed the bubble from {source}")
+        # This private copy cannot persist a renewal to the canonical source.
+        blob = {"claudeAiOauth": {key: value for key, value in oauth.items() if key != "refreshToken"}}
+    else:
+        blob = _claude_keychain_creds_interactive()
     if not (blob or {}).get("claudeAiOauth"):
         blob = _read_json_file(source)
         if (blob or {}).get("claudeAiOauth"):
@@ -4128,10 +4325,13 @@ def run_in_bubble(
         "TAUCETI_PUSH_REMOTE",
         "TAUCETI_TARGET_MARKER",
         "TAUCETI_REQUIRE_TARGET_MARKER",
+        "TAUCETI_ROADMAP_DIR",
     ):
         val = os.environ.get(var)
         if val:
             tcenv += f" {var}={shlex.quote(val)}"
+    if any(m.endswith(":/opt/roadmap:ro") for m in (mounts or ())):
+        tcenv += " TAUCETI_ROADMAP_CHECKOUT=/opt/roadmap"
     if helper_on:
         for key, value in {
             "TAUCETI_VERIFY_STATE": "/opt/verification-state",
