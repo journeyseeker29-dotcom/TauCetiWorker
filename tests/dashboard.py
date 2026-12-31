@@ -575,6 +575,7 @@ async def test_persistent_workers_view():
             await wait_for_worker_state(
                 pilot,
                 lambda: not app._workers_thread.is_alive() and app.query_one("#workers-tbl").row_count == 2,
+            )
             check("w opens the persistent Workers view", app.view == "workers")
             check("Workers view lists configured workers", app.query_one("#workers-tbl").row_count == 2)
             await pilot.press("down")
