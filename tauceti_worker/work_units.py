@@ -436,7 +436,9 @@ def _claim_held_elsewhere(w, key: str, repository: str) -> bool:
             isinstance(lease, dict)
             and isinstance(lease.get("owner"), str)
             and lease["owner"]
-            and lease["owner"] != os.environ.get("TAUCETI_CLAIM_OWNER")
+            # Before this round acquires, no per-round owner is exported yet: then a lease under
+            # this worker's own id is its own, as before.
+            and lease["owner"] != (os.environ.get("TAUCETI_CLAIM_OWNER") or w.cfg.wid)
             and type(lease.get("expires_at")) is int
             and lease["expires_at"] > time.time()
         )
