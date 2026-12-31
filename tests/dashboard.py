@@ -583,6 +583,84 @@ async def test_persistent_workers_view():
         tc.worker_manager.ensure_manager = old_ensure
 
 
+async def test_worker_selection_during_refresh():
+    """A load preserves the worker selected while it was running, and space toggles that worker."""
+    config = tc.default_workers_config()
+    tc.save_worker_specs(config, [tc.WorkerSpec(id="worker1"), tc.WorkerSpec(id="worker2")])
+    tui = sys.modules["tauceti_worker.tui"]
+    old_snapshots = tui.worker_snapshots
+    old_ensure = tc.worker_manager.ensure_manager
+    tc.worker_manager.ensure_manager = lambda _config: False
+    hold = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+
+    def snapshots(specs):
+        rows = old_snapshots(specs)
+        if hold.is_set():
+            hold.clear()
+            started.set()
+            release.wait(timeout=30)
+        return rows
+
+    async def wait_for(pilot, predicate):
+        deadline = time.monotonic() + 10
+        while not predicate() and time.monotonic() < deadline:
+            await pilot.pause(0.02)
+        return bool(predicate())
+
+    tui.worker_snapshots = snapshots
+    try:
+        app = tc._dashboard_app(CFG, loader=loader)
+        completed = set()
+        original_loaded = app._workers_loaded
+
+        def loaded(seq, *args):
+            original_loaded(seq, *args)
+            completed.add(seq)
+
+        app._workers_loaded = loaded
+        async with app.run_test() as pilot:
+            try:
+                await await_survey(app, pilot)
+                await pilot.press("w")
+
+                def idle():
+                    thread = app._workers_thread
+                    return app._worker_load_seq in completed and (thread is None or not thread.is_alive())
+
+                check("worker selection: initial load finished", await wait_for(pilot, idle))
+                check("worker selection: starts on worker1", app.worker_selected_id == "worker1")
+                hold.set()
+                app._refresh_workers()
+                seq = app._worker_load_seq
+                check("worker selection: refresh is held", await wait_for(pilot, started.is_set))
+                await pilot.press("down")
+                check("worker selection: down selects worker2", app.worker_selected_id == "worker2")
+                release.set()
+                check("worker selection: refresh finished", await wait_for(pilot, lambda: seq in completed))
+                check(
+                    "worker selection: refresh keeps worker2",
+                    app.worker_selected_id == "worker2"
+                    and bool(app.worker_rows)
+                    and app.worker_rows[app.worker_sel]["id"] == "worker2",
+                )
+                await pilot.press("space")
+                specs = {spec.id: spec.enabled for spec in tc.load_worker_specs(config)}
+                check(
+                    "worker selection: space disables only worker2",
+                    specs == {"worker1": True, "worker2": False},
+                )
+            finally:
+                release.set()
+                thread = app._workers_thread
+                await wait_for(pilot, lambda: thread is None or not thread.is_alive())
+    finally:
+        release.set()
+        tui.worker_snapshots = old_snapshots
+        tc.worker_manager.ensure_manager = old_ensure
+
+
 def test_dashboard_migrates_host_pref():
     """The sandbox pref key was renamed host -> bubble when the default flipped to host. An old prefs
     file (only the `host` key) must migrate as bubble = not host, so a user who was reviewing untrusted
@@ -761,6 +839,7 @@ async def run_all():
     await test_skip_dashboard()
     await test_umbrella_skip_dial()
     await test_persistent_workers_view()
+    await test_worker_selection_during_refresh()
     await test_loading_progress_status()
     await test_quit_responsive_during_slow_load()
     test_survey_progress_callback()
