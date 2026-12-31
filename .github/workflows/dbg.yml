@@ -1,0 +1,18 @@
+name: dbg
+on:
+  push:
+    branches: [grok/fix-1459-dbg3]
+permissions:
+  contents: read
+jobs:
+  t:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      UV_PYTHON: "3.14"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+      - run: .github/scripts/tools-pin.sh apply
+      - run: uv sync
+      - run: set -o pipefail; failed=0; for t in infra_failure_budget codex_authoring_pause codex_fallback overlaps progress_publication worker_sources; do echo "=== $t"; uv run python tests/$t.py || failed=1; done; exit $failed
