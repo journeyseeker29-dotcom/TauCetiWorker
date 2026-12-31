@@ -31,9 +31,13 @@ Once you have settled on a target, derive a short stable id for it and claim it 
 - **Target id:** `<slug>` = the target's most identifying phrase (its declaration name if it has one, else the key noun phrase of its statement/docstring), lowercased with every run of non-alphanumeric characters replaced by a single `-`. Keep it short and deterministic — another agent picking the *same* target should produce the *same* slug. Example: "the Galois group of a multiquadratic field is (ℤ/2)ⁿ" → `galois-group-multiquadratic-z2n`.
 - **Claim it:**
   ```
-  "__BIN__/claim.sh" acquire "author/<target-roadmap>/<slug>"
+  "__BIN__/claim.sh" acquire "author/<target-roadmap>/<slug>" __CLAIM_LEASE__
   ```
   Exit `0` = it's yours, proceed. Exit `1` = another agent already holds it — pick a DIFFERENT target and claim that instead. Exit `2` = the claim could not be registered (the worker's claim namespace, shared with other workers or in your fork, is unreachable); stop without building or opening a PR and say so in one line. Every other worker on this host is likely seeing the same error at the same moment, and an unclaimed target is how several of them would author it at once; the worker retries later.
+- **Keep it only while you work on it.** `__CLAIM_LEASE__` is the claim's lifetime in seconds, at least as long as a round can last: nothing renews it, and a shorter one lapses while you build, which lets another worker author the same target. If you give the target up before opening a PR (you switch to another target, or you retreat without a PR), release it at once, so that it is not kept from other workers for hours:
+  ```
+  "__BIN__/claim.sh" release "author/<target-roadmap>/<slug>"
+  ```
 - **Record it in the PR body** (required — the PR will be rejected without it): include the exact line
   ```
   <!--tauceti-target:v1 {"focus":"<target-roadmap>","id":"<slug>"}-->
@@ -66,6 +70,39 @@ from `__RUBRICS__` — the angles that most often send a PR back:
   you did not expect, is the most common finding of all.
 - **`generality`** — is any hypothesis stronger than the proof actually uses, and is any
   statement proved at a level a caller cannot instantiate?
+
+Then have the change read once by a reader who lacks your context, as a reviewer will: you know
+why each declaration is as it is, and a reviewer does not. If your CLI can start a subagent with a
+fresh context (one that starts without this conversation, not a fork of it), start exactly one, in
+the foreground, and wait for its answer. Give it the brief below with the paths of the files you
+added or changed, and nothing else: none of your reasoning, and no hint where you expect
+findings. Do not launch another agent CLI from the shell for this: it may have no login.
+
+> You are a second reader of a finished, uncommitted Lean 4 change to TauCeti, a library that
+> builds on Mathlib. You start from nothing but this text. The change compiles; do not judge
+> whether the mathematics is right. Read and search only: no edit, no build, no Lean.
+> Start with `git status --short` and `git diff HEAD`. In a file that already existed, judge only
+> the declarations the diff adds or changes; the rest is context. Read `__RUBRICS__`, then each
+> changed file once in full: <paths>. Under the rubrics `reuse`,
+> `generality`, `api-design`, `placement`, `proof-quality`, `documentation` and `naming`, and
+> no others, name what the project's reviewers would ask to change. Search (`grep`, little
+> context) only where a finding depends on it: a statement, or a substantial step inside a
+> proof, that the pinned Mathlib (`.lake/packages/mathlib/Mathlib`) or `TauCeti/` may already
+> have; the siblings of a new name; the file where a general lemma belongs. Report a finding
+> only if you are confident that a reviewer would request the change and that it can be made
+> inside this change; when in doubt, leave it out. No praise, no summary. Aim at 8 minutes. At
+> most 12 findings, the most important first, each as: rubric, `file:line`, declaration, what
+> is wrong in one sentence, the fix in one sentence, and for `reuse` the existing declaration
+> and its file. If there is nothing, answer `NO FINDINGS`.
+
+Fix every finding that is right, in one pass and everywhere in the change it applies; for one
+you do not follow, give the reason in one line of your final report. Do not start a second
+reader.
+A wait that only times out is not a failure: wait again, up to about 12 minutes, and do not
+edit while the reader is still running.
+If you cannot start such a subagent, or it fails or gives no usable answer, go on at
+once and take its place: read your change once more from top to bottom against those seven
+rubrics, as someone who has seen only the diff.
 
 Then, if `.github/pull_request_template.md` in this checkout has a `Quality pass:` block, run
 the quality pass: the block's checks, which the `quality-pass` rubric holds your report of. Run
@@ -105,4 +142,4 @@ You author from **your own fork** of TauCetiProject/TauCeti (`__FORK__/TauCeti`)
 - On Forgejo the wrapper settles an unconfirmed create itself, and its answer is final: a printed PR URL means the PR is open. Follow what its message says (at most one more run); never poll `gh pr list` or loop with `sleep` around it. If the PR could not be confirmed, report the pushed branch and the wrapper's message; the worker checks the branch for a PR after the round.
 
 ## Report a submitted PR
-After opening a PR, end with a concise summary: the target and target roadmap you chose, the designated milestone it serves, why it was the most effective current step towards that milestone, the file(s) added and line count, the PR number/URL, the rubrics you read, and what your own review of the diff found and changed. Quote the `scope:` line and state that the build and audit you ran were local checks, not CI; CI verifies the pushed PR.
+After opening a PR, end with a concise summary: the target and target roadmap you chose, the designated milestone it serves, why it was the most effective current step towards that milestone, the file(s) added and line count, the PR number/URL, the rubrics you read, what your own review of the diff found and changed, and whether a second reader ran (if not, why) and what it found and you changed. Quote the `scope:` line and state that the build and audit you ran were local checks, not CI; CI verifies the pushed PR.
