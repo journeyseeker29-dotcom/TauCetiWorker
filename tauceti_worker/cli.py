@@ -35,7 +35,7 @@ from .agents import (
     BUBBLE_REPO,
     KIRO_BUBBLE_MIN_VERSION,
     BuildCacheWait,
-    _agy_keyring_token,
+    _agy_keyring_lookup,
     _agy_source_auth_dir,
     _read_agy_oauth_token,
     _resolve_agy_bubble_binary,
@@ -78,6 +78,7 @@ from .config import (
     legacy_project,
     log,
     one_line,
+    own_branches,
     progress_max_open,
     progress_strategy,
     roadmap_only,
@@ -536,6 +537,18 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="opt OUT of avoiding roadmap targets other contributors have claimed on the "
         "intentions board (claim-respect is on by default). Sets $TAUCETI_RESPECT_CLAIMS=false",
+    )
+    p.add_argument(
+        "--own-branches",
+        dest="own_branches",
+        default=None,
+        metavar="REGEX",
+        help="maintain only pull requests whose head branch name the regular expression matches "
+        "anywhere (re.search): rebase, fix, fix-ci, bump and lint-repair take no other, and only "
+        "those of your own count toward --max-open-prs. For one login shared by several operators, "
+        "e.g. --own-branches='-(alpha|beta)$' for the workers `alpha` and `beta`, since roadmap "
+        "branches end in -<worker id>. Reviews are unaffected. Overrides $TAUCETI_OWN_BRANCHES for "
+        "this run",
     )
     p.add_argument(
         "--no-reactions",
@@ -1221,6 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
                     "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
+                    "targets_format": 2,
                     "self_tested": 1,
                     "source_selection": 1,
                     "prefer_forge": 1,
@@ -1731,6 +1745,12 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         os.environ["TAUCETI_ROADMAP_EXTRA_IDENTITIES"] = args.roadmap_extra_identities
     if getattr(args, "respect_claims", None) is False:
         os.environ["TAUCETI_RESPECT_CLAIMS"] = "false"
+    if getattr(args, "own_branches", None) is not None:
+        os.environ["TAUCETI_OWN_BRANCHES"] = args.own_branches
+    try:
+        own_branches()
+    except re.error as e:
+        raise Die(f"--own-branches / $TAUCETI_OWN_BRANCHES: not a regular expression ({e})") from None
     # --auto-refresh likewise, so a loop child renews on the same authority the driver was given.
     if getattr(args, "auto_refresh", None):
         os.environ["TAUCETI_AUTO_REFRESH"] = "1"
@@ -2122,7 +2142,7 @@ def cmd_host_doctor(args) -> int:
             note += f", id {acct.account_id}"
         rows.append(("codex account", acct.describes_an_account and not acct.conflict, note))
     claude_creds = claude_dir(cfg.home) / ".credentials.json"
-    if _safe_exists(claude_creds) or sys.platform != "darwin":
+    if _safe_exists(claude_creds) or sys.platform != "darwin" or claude_usage_credentials() is not None:
         rows.append(("claude creds", _safe_exists(claude_creds), str(claude_creds)))
     else:
         # macOS keeps Claude creds in the login Keychain, not a file; the pacer reads them there.
@@ -2149,12 +2169,12 @@ def cmd_host_doctor(args) -> int:
     agy_state = agy_dir / "jetski_state.pbtxt"
     agy_token_ok = _safe_exists(agy_token)
     agy_state_ok = _safe_exists(agy_state)
-    agy_keyring_ok = False if agy_token_ok else (_agy_keyring_token() is not None)
-    agy_auth_ok = agy_token_ok or agy_keyring_ok or agy_state_ok
+    agy_keyring = None if agy_token_ok else _agy_keyring_lookup(agy_dir.parent)
+    agy_auth_ok = agy_token_ok or agy_keyring is not None or agy_state_ok
     agy_note = (
         str(agy_token)
         if agy_token_ok
-        else ("OS keyring (service=gemini, username=antigravity)" if agy_keyring_ok else str(agy_state))
+        else (f"OS keyring (service=gemini, username={agy_keyring[0]})" if agy_keyring else str(agy_state))
     )
     rows.append(("agy auth", agy_auth_ok, agy_note))
     kiro_db = kiro_data_dir(cfg.home) / "data.sqlite3"
